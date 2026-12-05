@@ -20,7 +20,7 @@ import { getRssAttemptDiagnostics, recordCronTiming, safeSyncRss, testRssFetch }
 import { enqueueRss } from "./ingest-producer";
 import { processIngestMessage } from "./ingest-consumer";
 import { claimInlineSyncMinute } from "./inline-gate";
-import { annotateAbcdCut, annotateAbcdPath, isAbcdExperimentEnabled, pickAbcdCut } from "./abcd-experiment";
+import { abcdExperimentTag, annotateAbcdCut, annotateAbcdPath, getAbcdVersion, pickAbcdCut, pickAbcdCutV2FromBytes } from "./abcd-experiment";
 import type { AbcdCut } from "./abcd-experiment";
 import type { IngestMessageV1 } from "./ingest-message";
 import { adminSettingsResponse, adminStatus, adminUsersResponse, deleteAdminUser, handleAdmin, isAdmin, runtimeSettings, updateAdminSettings } from "./settings";
@@ -526,21 +526,15 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
   return new Response("Not found", { status: 404 });
 }
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    noteFirstInIsolate();
-    try {
-      return await handleFetch(request, env, ctx);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (new URL(request.url).pathname.startsWith("/api/")) return json({ ok: false, error: message }, 500);
-      return new Response(`<!doctype html><meta charset="utf-8"><title>NodeSeek RSS Reader Error</title><body style="font-family:system-ui;margin:2rem;line-height:1.6"><h1>NodeSeek RSS Reader Error</h1><pre style="white-space:pre-wrap">${message.replace(/[&<>'"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[ch] || ch))}</pre><p>Check <code>/health</code> and Cloudflare Worker bindings.</p></body>`, { status: 500, headers: { "content-type": "text/html; charset=utf-8" } });
-    }
-  },
-  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+export interface ScheduledOptions {
+  drawCutBytes?: (length: number) => Uint8Array | readonly number[];
+}
+
+export async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext, options?: ScheduledOptions): Promise<void> {
     const role = resolveCronRole(event.cron);
     const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
-    const abcdActive = isAbcdExperimentEnabled(ingestMode, env.ABCD_EXPERIMENT);
+    const abcdVersion = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
+    const abcdActive = abcdVersion !== undefined;
     let abcdCut: AbcdCut | undefined;
     let abcdSpan: Span | undefined;
     // MEASURE_CRON is a temporary inline-only switch. Flag off keeps the real
@@ -577,16 +571,24 @@ export default {
         emitRunLog(run, "skipped", "inline_tick_duplicate");
         return;
       }
-      if (abcdActive) {
-        const byte = crypto.getRandomValues(new Uint8Array(1))[0] & 3;
-        abcdCut = pickAbcdCut(byte);
+      if (abcdActive && abcdVersion !== undefined) {
+        // v1 reads one byte; v2 reads four and runs the bounded first-accept
+        // picker, falling back to D when all four bytes reject. The injected
+        // draw is only consulted here: off, queue, and gate losers never call it.
+        const drawCutBytes = options?.drawCutBytes ?? ((length: number): Uint8Array => crypto.getRandomValues(new Uint8Array(length)));
+        if (abcdVersion === "1") {
+          const bytes = drawCutBytes(1);
+          abcdCut = pickAbcdCut(Number(bytes[0] ?? 0));
+        } else {
+          abcdCut = pickAbcdCutV2FromBytes(Array.from(drawCutBytes(4)));
+        }
         // getActiveSpan is documented but absent from the pinned type package;
         // guard it so a type/runtime drift can never crash a cut invocation.
         const tracing = ctx.tracing;
         abcdSpan = tracing && typeof tracing.getActiveSpan === "function" ? tracing.getActiveSpan() : undefined;
-        annotateAbcdCut(abcdSpan, abcdCut);
+        annotateAbcdCut(abcdSpan, abcdCut, abcdExperimentTag(abcdVersion));
         if (abcdCut === "A") {
-          annotateAbcdPath(abcdSpan, "A");
+          annotateAbcdPath(abcdSpan, "A", abcdExperimentTag(abcdVersion));
           return;
         }
       }
@@ -618,7 +620,7 @@ export default {
     }
 
     const abcdPath = (path: string): void => {
-      if (abcdCut !== undefined) annotateAbcdPath(abcdSpan, path);
+      if (abcdCut !== undefined && abcdVersion !== undefined) annotateAbcdPath(abcdSpan, path, abcdExperimentTag(abcdVersion));
     };
 
     let context: CronStateSnapshot;
@@ -767,16 +769,23 @@ export default {
         return;
       }
       if (abcdCut === "D") abcdPath("D");
+      else if (abcdCut === "D_no_fts") abcdPath("D_no_fts");
       const result = ingestMode === "queue"
         ? await enqueueRss(env, maxNewPosts === undefined ? undefined : { maxNewPosts })
-        : await withPhase(metrics, "sync", () => safeSyncRss(env, { maxNewPosts, searchComplete, firstSyncDone: stateAfterLease.firstSyncDone, abcdCut: abcdCut === "C" ? "C" : undefined }));
+        : await withPhase(metrics, "sync", () => safeSyncRss(env, {
+          maxNewPosts,
+          searchComplete,
+          firstSyncDone: stateAfterLease.firstSyncDone,
+          abcdCut: abcdCut === "C" || abcdCut === "C2" ? abcdCut : undefined,
+          skipSearchIndex: abcdCut === "D_no_fts"
+        }));
       if (!result.ok && isQuotaStop(result.error)) {
         console.error("RSS sync hit D1 daily write quota; ending invocation", String(result.error ?? ""));
         emitRunLog(run, "failed", "rss_quota");
         return;
       }
-      if (abcdCut === "C") {
-        abcdPath(result.ok ? "C" : "failed");
+      if (abcdCut === "C" || abcdCut === "C2") {
+        abcdPath(result.ok ? abcdCut : "failed");
         return;
       }
       if (ingestMode === "queue") {
@@ -1098,6 +1107,21 @@ export default {
         await releaseLease();
       }
     }
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    noteFirstInIsolate();
+    try {
+      return await handleFetch(request, env, ctx);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (new URL(request.url).pathname.startsWith("/api/")) return json({ ok: false, error: message }, 500);
+      return new Response(`<!doctype html><meta charset="utf-8"><title>NodeSeek RSS Reader Error</title><body style="font-family:system-ui;margin:2rem;line-height:1.6"><h1>NodeSeek RSS Reader Error</h1><pre style="white-space:pre-wrap">${message.replace(/[&<>'"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[ch] || ch))}</pre><p>Check <code>/health</code> and Cloudflare Worker bindings.</p></body>`, { status: 500, headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+  },
+  scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    return runScheduled(event, env, ctx);
   },
   async queue(batch: MessageBatch<IngestMessageV1>, env: Env): Promise<void> {
     const run = createRunContext("consumer", noteFirstInIsolate());

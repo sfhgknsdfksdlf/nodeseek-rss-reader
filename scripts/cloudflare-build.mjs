@@ -27,8 +27,10 @@ const htmlMode = readMode("HTML_MODE", "regex", ["regex", "rewriter"]);
 const itemsPerMessage = readMode("INGEST_ITEMS_PER_MESSAGE", "5", ["1", "3", "5"]);
 // Temporary cron measurement switch; off unless MEASURE_CRON is explicitly "1".
 const measureCron = (process.env.MEASURE_CRON || "").trim() === "1" ? "1" : "";
-// Temporary A/B/C/D CPU-stage experiment switch; off unless ABCD_EXPERIMENT is explicitly "1".
-const abcdExperiment = (process.env.ABCD_EXPERIMENT || "").trim() === "1" ? "1" : "";
+// Temporary CPU-stage experiment switch. Exact "2" enables the v2 six-cut
+// generation; a trimmed "1" keeps the legacy v1 behavior; anything else is off.
+const rawAbcdExperiment = process.env.ABCD_EXPERIMENT;
+const abcdExperiment = rawAbcdExperiment === "2" ? "2" : (rawAbcdExperiment || "").trim() === "1" ? "1" : "";
 
 function commitVersion() {
   const result = spawnSync("git", ["rev-parse", "--short=7", "HEAD"], { cwd: root, encoding: "utf8" });

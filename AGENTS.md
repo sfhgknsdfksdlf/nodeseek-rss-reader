@@ -32,7 +32,7 @@ This is one package, not a monorepo. `migrations/` and `scripts/` are independen
 
 | Symbol/module | Location | Role |
 |---|---|---|
-| Worker `fetch`/`scheduled`/`queue` | `src/index.ts` | Request routing; three-cron role routing with `cron_route` log; inline per-minute gate; state-machine cron orchestration (state 0 sync→claim/build; state 1 verify/recover only; state 2 sync→subscriptions→cleanup→prune); Queue consumer entry; debug status; static `/go` interstitial shell |
+| Worker `fetch`/`scheduled`/`queue` | `src/index.ts` | Request routing; three-cron role routing with `cron_route` log; inline per-minute gate; state-machine cron orchestration (state 0 sync→claim/build; state 1 verify/recover only; state 2 sync→subscriptions→cleanup→prune); Queue consumer entry; debug status; static `/g` interstitial shell; `/go` returns 410 |
 | RSS sync/parser | `src/rss.ts` | Fetch strategies, parse, D1 insert, chunk full-parse helpers for the ingest consumer, diagnostics |
 | Cron role routing | `src/cron-role.ts` | Maps the three distinct cron texts to `sync`/`notify`/`maintenance` (`unknown` otherwise) |
 | Inline sync gate | `src/inline-gate.ts` | `last_inline_tick_minute` per-UTC-minute claim so merged/duplicate triggers run RSS once; D1 failure fails open |
@@ -102,7 +102,7 @@ This is one package, not a monorepo. `migrations/` and `scripts/` are independen
 - Ingest messages are versioned (`IngestMessageV1`): ≤10 items, 64KB target, 120KB hard cap in UTF-8. Never truncate post bodies to fit; an oversize single item is recorded in `sync_state.last_ingest_error` and skipped.
 - This phase adds no D1 migration; only `sync_state` keys (`last_inline_tick_minute`, `first_sync_guids`, `first_sync_started_at`, `first_sync_incomplete` timeout release audit, `notification_lease`, `notification_cursor_post_id`/`notification_cursor_subscription_id`/`notification_cursor_channel`, `last_ingest_error`). Queue names are fixed: `nodeseek-rss-reader-ingest` + `nodeseek-rss-reader-ingest-dlq` (consumer `max_batch_size=1`, `max_concurrency=1`, `max_retries=5`).
 - RSS scope is fixed to `https://rss.nodeseek.com/`; `posts.guid` is the stable RSS identity.
-- Post cards open the source URL through the root-relative `/go?v=2#p=<post id>&u=<encodeURIComponent(source URL)>` interstitial (owner-approved 2026-09-06, see APPROVED DESIGN「后台打开标红 /go 中转」); root-relative links resolve against the current domain, so multiple custom domains need no detection logic. Read receipts still go through `POST /api/read-state`. The interstitial is a static client-side shell served at `GET /go`; the server never redirects.
+- Post cards open the source URL through the root-relative `/g?v=1#p=<post id>&g=<encoded GUID>&e=<epoch>&u=<compact target>` interstitial (owner-approved 2026-11-24, see APPROVED DESIGN「已读状态身份修复」); root-relative links resolve against the current domain, so multiple custom domains need no detection logic. Read receipts still go through `POST /api/read-state` with `{postId,guid,epoch}`. `GET /go` returns 410; the new interstitial is a static client-side shell served at `GET /g`; the server never redirects.
 - Logged-in read state is D1-backed; anonymous read state is localStorage-backed.
 - Rule imports are all-or-nothing: fully validate first, then replace with exactly one `env.DB.batch()` per handler; never delete before validation succeeds. A missing top-level collection key (`groups`/`patterns`/`rules`) is a client bug and is rejected, not treated as an empty import; an explicit empty array means "replace with empty". Per-group `patterns` inside a highlight import stays optional and defaults to `[]` (normalize-and-default semantics for display-only fields).
 - All rule-writing endpoints (imports, highlight PUT, block POST, subscription POST) share the same chained-aware `validatePatternInput` gate: whole-trim ≤200 chars (separators and internal spaces count) → `parseChainedRule` (literal `####` split, 1..4 segments, empty/whitespace-only segments rejected) → per-segment `safeRegex` compile. Reject before any D1 call; never persist patterns the matcher would silently drop; store the whole trimmed original string — parsing happens again at match time.
@@ -209,7 +209,7 @@ De-facto QA method: run `wrangler dev`, then exercise routes with `curl.exe` usi
 - Cloudflare Workers Builds injects only `WORKERS_CI_BRANCH` (never `CF_PAGES_BRANCH`/`CF_BRANCH`/`GITHUB_REF_NAME`/`BRANCH`); the old env-var chain therefore never fired in CF builds — root cause of the factory incidents. The script is intentionally branch-agnostic; do not reintroduce branch detection.
 - A Workers Builds project can only deploy the Worker it is connected to: on config `name` mismatch, CI overrides the name (warning; it may also auto-open a PR editing `wrangler.jsonc`). Both account projects must be named `nodeseek-rss-reader`.
 - `npm run cf:build` is preparation-only (D1 create/reuse, queue create/reuse, migrations, table verify, dry-run — no deploy); `npm run deploy:generated` is final-deploy-only. The build script rewrites BOTH `wrangler.generated.jsonc` and the root `wrangler.jsonc` (name + D1 binding + queue blocks) — that is why the committed root config carries no binding.
-- Before pushing the `factory` branch, the factory-connected build project in the production account must be deleted, or that project rebuilds and redeploys production.
+- `factory` is the test branch: it is connected to a Workers Builds project in a separate, independent Cloudflare test account. The production account has no factory-connected build project, so pushing `factory` never redeploys production. All verification (traces/canary/instrumentation) runs on `factory` + the independent test account.
 - The build generator applies ALL pending migrations. `wrangler.jsonc` `vars` contains `RSS_URL`, `INGEST_MODE` (`inline` default), `HTML_MODE` (`regex` default), plus `COMMIT_VERSION`, injected at build time by `scripts/cloudflare-build.mjs` (`git rev-parse --short=7 HEAD`; written to both the generated and root configs); `wrangler.local-qa.jsonc` pins `COMMIT_VERSION: "local"` for dev. `SESSION_SECRET`, `ADMIN_USERNAME`, and `MAIL_PROVIDER` were removed — code never reads them.
 - `wrangler.local-qa.jsonc` is committed (placeholder `database_id: local-qa-only`): `npm run dev` and `npm run db:migrate:local` point at it so local development has the `DB` binding; remote deploy always uses the build-generated config.
 - Generated config stays at repository root; moving it under `.wrangler/` previously broke migrations.
@@ -282,7 +282,7 @@ De-facto QA method: run `wrangler dev`, then exercise routes with `curl.exe` usi
 
 ### API（当前完整清单）
 
-- `GET /`、`GET /page/:page`：SSR 帖子列表；`GET /health`；`GET /icon.svg`；`GET /manifest.webmanifest`；`GET /go`：后台打开中转外壳（静态、immutable 长缓存，不查库、不重定向）。
+- `GET /`、`GET /page/:page`：SSR 帖子列表；`GET /health`；`GET /icon.svg`；`GET /manifest.webmanifest`；`GET /g?v=1`：后台打开中转外壳（静态、immutable 长缓存，不查库、不重定向）；`GET /go` 返回 410。
 - `GET /admin?token=ADMIN_SECRET`：独立管理员页；`POST /telegram/webhook`。
 - `GET /api/posts`：JSON 帖子列表。
 - `POST /api/auth/register|login|logout`；`GET /api/me`；`PUT /api/me/email`；`PUT /api/me/telegram`；`GET /api/account`；`GET /api/notification-settings`；`POST /api/read-state`。
@@ -293,7 +293,7 @@ De-facto QA method: run `wrangler dev`, then exercise routes with `curl.exe` usi
 - 导入：`POST /api/import/highlights|blocks|subscriptions`。
 - 诊断：`GET /api/rss-test`、`GET /api/debug/status?token=ADMIN_SECRET`（非 `live=1` 不做实抓）；debug 另含 `searchIndex.building`/`searchIndex.lastError`（索引构建状态与最近错误）、`storage`（`sizeBytes`/`limitBytes`/`targetBytes`/`active`/`deletedToday`/`lastPruneAt`/`lastPruneError`）、通知游标 `notification_cursor_post_id`/`notification_cursor_subscription_id`/`notification_cursor_channel` 与 `timings.storageMs`。
 - 管理：`GET|PUT /api/admin/settings`、`GET /api/admin/users`、`DELETE /api/admin/users/:id`。
-- 卡片经根相对 `/go?v=2#p=<id>&u=<原帖链接>` 中转外壳在新标签打开原帖，已读回执走 `POST /api/read-state`（2026-09-06 owner 批准；外壳纯客户端，服务端不做重定向，见「后台打开标红 /go 中转」）。
+- 卡片经根相对 `/g?v=1#p=<id>&g=<GUID>&e=<epoch>&u=<紧凑目标>` 中转外壳在新标签打开原帖，已读回执走 `POST /api/read-state`（2026-11-24 owner 批准；`/go` 返回 410；外壳纯客户端，服务端不做重定向，见「已读状态身份修复」）。
 
 ### RSS 抓取与失败诊断
 
@@ -325,11 +325,13 @@ De-facto QA method: run `wrangler dev`, then exercise routes with `curl.exe` usi
 - 用户名/时间芯片增高采用「垂直 padding 增量 + 等量负上下 margin」补偿，保持按钮中心到卡片边框距离不变（owner 2026-09-06）；调整 padding 必须同步负 margin（基础档 `padding:.35rem .28rem;margin:-.25rem 0`，移动端 `padding:.3rem .22rem;margin:-.24rem 0`）。
 - 移动端（≤520px）品牌字号压缩为 `clamp(15px,4.2vw,18px)` 且 `white-space:nowrap` 永不折行；登录态用户名 span 手机端可见（`hide-sm` 已移除），`.auth` 与 `.auth>span` 的 `min-width:0` 构成收缩链——头部挤压全部由 span 吸收、自动省略号，全局上限 200px，按钮 `min-width:auto` 永不被压碎（owner 2026-09-06）。
 - 首页品牌后显示构建 commit 短版本号：生产构建由 `scripts/cloudflare-build.mjs` 通过 `git rev-parse --short=7 HEAD` 注入 `COMMIT_VERSION`，缺失时显示 `local`；桌面端与品牌同行，≤520px 手机端换到品牌下方，不新增路由、存储或依赖。
-- 点击卡片在新标签打开原帖并标记已读；已读标记为仅标题紫红 `#ac0079`，正文与灰色行保持原色（2026-09-09 修订；此前整卡继承红色，owner 确认仅标题变色）。中键/长按“后台打开”经 `/go` 中转外壳同样标记已读（见「后台打开标红 /go 中转」）。
+- 点击卡片在新标签打开原帖并标记已读；已读标记为仅标题紫红 `#ac0079`，正文与灰色行保持原色（2026-09-09 修订；此前整卡继承红色，owner 确认仅标题变色）。中键/长按“后台打开”经 `/g` 中转外壳同样标记已读（见「已读状态身份修复」）。
 - 正文图片 markdown 与 image 标签渲染为响应式图片。
 - 帖子卡片标题与正文 `word-break:break-all`：填满行内容宽度再换行（owner 2026-09-06 批准；避免示例中 `aaaaaaaaaa-` 未满行即提前换行，接受英文行尾按字符断词，中文逐字换行不受影响）。
 
-### 后台打开标红 /go 中转（2026-09-06 owner 批准）
+### 后台打开标红 /go 中转（2026-09-06 owner 批准；2026-11-24 已被「已读状态身份修复」取代）
+
+> **已被取代**：`/go?v=2` 与 localStorage 数字已读键已废弃；新链接为 `/g?v=1...`，旧 `/go` 返回 410。以下内容仅作历史记录，实施以文末「已读状态身份修复（2026-11-24 owner 批准）」为准。
 
 **需求**：中键点击、手机长按菜单“后台打开”帖子时，列表页也要标红。此前只有左键 `click` 触发回执：中键触发 `auxclick`、上下文菜单路径不产生任何页面事件，均无法标记；浏览器对“上下文菜单选了后台打开”没有任何可用信号，精确覆盖只能让打开动作本身经过本站。
 
@@ -396,7 +398,7 @@ README 记录 Cloudflare Workers GitHub 集成流程：主路径无需手动建 
 
 **9. 浏览器处理与防闪现**：顺序固定：先 block（移除/隐藏匹配项），再对仍可见内容 highlight。首屏不能长时间以未处理状态显示；在现有 SSR/client 结构中设最小预处理状态，规则准备与 block 先完成再进入高亮。正则必须继续通过现有安全检查与编译路径；不得使用未校验动态正则，不得因客户端缓存跳过服务端安全约束。
 
-**10. XSS 与安全约束**：帖子标题/正文/用户名/板块/链接与规则相关文本继续走现有 HTML 转义或安全 HTML 路径；`href`、`data-*` 属性值必须属性转义，外部帖子链接保持 `<a target="_blank">` 新标签打开行为（2026-09-06 owner 批准改为经根相对 `/go` 中转外壳，见「后台打开标红 /go 中转」；中转仅承载跳转与已读回执，不承载授权，服务端不做重定向）；规则文本不是 HTML，不得直接拼接进标记，嵌入的规则载荷必须安全结构化编码传输、客户端解析后作数据使用；服务端会话与用户身份决定可读规则范围，localStorage 只能作为对应用户范围的缓存，不能成为跨用户授权机制；page size、page number 等查询参数必须服务端校验。
+**10. XSS 与安全约束**：帖子标题/正文/用户名/板块/链接与规则相关文本继续走现有 HTML 转义或安全 HTML 路径；`href`、`data-*` 属性值必须属性转义，外部帖子链接保持 `<a target="_blank">` 新标签打开行为（2026-11-24 owner 批准改为经根相对 `/g` 中转外壳，见「已读状态身份修复」；中转仅承载跳转与已读回执，不承载授权，服务端不做重定向）；规则文本不是 HTML，不得直接拼接进标记，嵌入的规则载荷必须安全结构化编码传输、客户端解析后作数据使用；服务端会话与用户身份决定可读规则范围，localStorage 只能作为对应用户范围的缓存，不能成为跨用户授权机制；page size、page number 等查询参数必须服务端校验。
 
 **11. 回滚设计**：实现保持可逆——分页查询、页面数据、SSR pager、客户端分页请求、规则载荷处理、page size 读取保持模块边界清晰；无总数分页出问题可临时恢复旧分页渲染与计数逻辑（不得描述为目标设计）；规则版本或防闪现出问题优先关闭客户端增量规则缓存路径，回退同页发送完整规则并保持“先屏蔽、后高亮”；Admin page_size 异常回退安全默认 80；回滚不得引入 KV 或其他存储，也不得改写已部署历史迁移。
 
@@ -441,7 +443,7 @@ README 记录 Cloudflare Workers GitHub 集成流程：主路径无需手动建 
 - 清理：`cleanup.ts` 不按年龄删帖。容量裁剪按最旧优先、每批最多 100 帖，在同一 D1 batch 中依次删除 `read_states`、`posts_search_trigram`、`posts_search_bigrams`、`posts`；满库回退只先删 `read_states`、再删 `posts`，留下的 FTS 孤儿在低于触发阈值且未 `blocked_full` 时按游标每表每轮最多清理 25 行。
 - 诊断：`/api/debug/status` 增加 `searchIndex.building`（`complete!==1` 即 true）与 `searchIndex.lastError`；搜索计时 `searchParseMs`/`searchQueryMs` 记入 `home.timings.queryPosts`（原 `searchRegexCompileMs`/`searchMatchMs`/`scanMs` 等字段已移除）。
 
-**排除项**：不新增路由/依赖/存储；普通列表 pager（`page=N` 链接）不变；已读、`/go` 中转、规则契约不变。
+**排除项**：不新增路由/依赖/存储；普通列表 pager（`page=N` 链接）不变；已读、`/g` 中转、规则契约按「已读状态身份修复」执行。
 
 ### D1 容量自动裁剪（2026-11-20 owner 批准；2026-11-21 修订）
 
@@ -611,3 +613,45 @@ README 记录 Cloudflare Workers GitHub 集成流程：主路径无需手动建 
 - Cloudflare Queues 定价/限制/本地开发文档；Queues free plan changelog（2026-02-04）。
 - `angristan/larafeed`、`ituff/cfrss`、`philippdubach/cloudflare-rss-aggregator`、`adewale/planet_cf`、`macieklamberski/feedsmith`。
 - HTMLRewriter 官方文档；SQLite FTS5 contentless/trigram 文档。
+
+### 已读状态身份修复（2026-11-24 owner 批准）
+
+**需求**：修复 Time Travel 回退后新同步帖子被旧 localStorage 数字 ID 已读键误标红的问题；登录态已读跟随 D1 回退；匿名只存本地；旧 `/go?v=2` 废弃；新开 `/g`；无 D1 schema 迁移、不清库、不重编号。
+
+**根因**：客户端已读身份是可复用的数字 `post_id`；Time Travel 回退让 posts/read_states/`sqlite_sequence` 回退，新帖复用 ID；客户端只按数字 ID 套旧键，不核对 GUID。桌面无旧键、退出登录清键，故表现为单设备误红。
+
+**新链接契约**：
+- `GET /g?v=1#p=<post id>&g=<encoded GUID>&e=<epoch>[&a=1|&i=<userId>][&c=1]&u=<compact target>`。`a=1` 表示匿名页生成；`i=<userId>` 表示登录页生成；两者互斥。`c=1` 仅左键点击时临时追加，表示列表页已上传；`u` 对标准 nodeseek 链接只存 path，外壳补 `https://www.nodeseek.com`，非标准子域存紧凑完整 URL。
+- 外壳校验目标 hostname 属于 `nodeseek.com` 或其子域；广播 `{postId,guid,epoch}`；匿名（`a=1`）只写 `read:anon:v2:<encodeURIComponent(guid)>`、不 POST、不写 pending；登录左键（`i`+`c=1`）只广播，列表页负责上传；登录后台打开（`i` 且无 `c=1`）先按 `i+epoch+guid` 乐观写 pending，再广播并 keepalive POST 一次，然后跳转；POST 失败时 pending 留在正确用户作用域，下次列表页/`online` 补传，成功后的重复 POST 由幂等 upsert 吸收。
+- `GET /go` 返回 410；旧 `{postId}` body 返回 410；新页面忽略旧 v2 仅含 `postId` 的广播。
+
+**登录态**：
+- 首屏只用 D1/SSR `is_read`；不再读取 `read:user:<uid>:<postId>` 长期键；点击立即标红，刷新以 D1 为准。
+- 持久 pending：`read:pending:v3:<encodedUserId>:<encodedEpoch>:<encodedGuid>`，值 `{postId,guid,createdAt,nextRetryAt}`；每用户 100 条、TTL 7 天；加载只应用 user+epoch+GUID/ID 匹配项；2xx 删除，401 清当前用户，409 清旧 epoch，404 删该条；`503` 冻结不终止，按 `Retry-After`/退避继续，解冻后自动继续；退避 1/2/4/8/16/30s；触发 load/online/visibility/timer/reopen；同 tab `inFlight`，跨 tab BroadcastChannel。
+
+**匿名**：`read:anon:v2:<encodedGuid>`，只存本地、不上传 D1；旧 `read:<digits>` / `read:anon:<digits>` 永久忽略并一次性失效；不导入登录账户。
+
+**`READ_TIMELINE_EPOCH`**：Worker `vars`，不写 D1；生产初值 `"1"`，本地 QA `"local"`；页面 payload 暴露，API 校验；Time Travel 恢复后 bump 并重新部署；旧 epoch 返回 409 并清理 pending。
+
+**`READ_WRITE_FREEZE`**：Worker `vars`，默认 `"0"`；`"1"` 时 `/api/read-state` 返回 503 + `Retry-After`，D1 零写入；客户端降频重试（`Retry-After`/退避），不永久停止，解冻后自动继续；仅用于 restore 窗口。恢复顺序：冻结写入 + bump epoch（一次部署）→ 排空在途 → restore → 验证 → 解除冻结（同一新 epoch）；失败保持冻结。
+
+**API 契约**：`POST /api/read-state` body `{postId,guid,epoch}`；状态码优先级 `401` 未登录 → `410` 旧协议 → `400` 非法 → `503` 冻结 → `409` epoch 过期 → `404` 帖子/GUID 不匹配 → `204` 成功；冻结期间旧 epoch 也返回 503，解冻后才进入 epoch 校验。写入单条 SQL：
+`INSERT INTO read_states (user_id,post_id,opened_at) SELECT ?,p.id,? FROM posts p WHERE p.id=? AND p.guid=? ON CONFLICT(user_id,post_id) DO UPDATE SET opened_at=excluded.opened_at`；`opened_at` 用服务端时间。
+
+**P1**：只写 README，删除 sentinel/high-water 方案；README 保留 restore bookmark、冻结+epoch、session 失效、previous bookmark 等步骤。
+
+**排除项**：不做 D1 migration、不清库、不重编号已碰撞 `670222/670226/670227`、不保留 `/go?v=2` 兼容、不引入 Snowflake/ULID/新存储或新依赖。
+
+**完整设计与 QA 手册**：`docs/2026-11-24-read-state-identity-fix.md`（owner 已批准；实施前已并入本节）。
+
+### C2 / D-no-FTS CPU 实验（2026-12-04 实现，factory 测试分支，未部署）
+
+**范围**：只改 factory 测试分支 + 独立测试账号；不修改 `main`/生产账号。设计：`docs/2026-12-04-abcd-v2-experiment.md`（与 `.omo/plans/` 同步）。
+
+**实现**：`ABCD_EXPERIMENT=1|2|off`；六切点 `A/B/C2/C/D/D_no_fts`；`D_no_fts` 只跳过即时 FTS/索引 pre-mark/restore，posts/状态/通知/cleanup 照常；`runScheduled` 可选 `drawCutBytes` 接缝；build gate 仅原始 `"2"` 启用 v2；QA force/fault/log/control 只在 `scripts/qa/abcd-worker.ts`，不进入部署入口。
+
+**本地 QA**：`npm run qa:abcd:async` full（gate/v1/c2c/d/repair）**9/9 PASS**，1,309,611ms，summary `/tmp/abcd-qa-evidence-2026-12-04T21-16-42-022Z.json`；`--suite repair` 独立 PASS；fixtures 231/231；6 组 removed/portClosed，cleanup success，duplicates 空，无 token/active workerd。
+
+**复审**：Momus **[OKAY]**；Oracle 最终 **[APPROVE WITH NOTES]**（仅 signal 日志可复核性 note，无 blocker）。
+
+**状态**：未提交/未部署；owner 决定是否在 factory 测试账号部署；部署后按设计 §6 执行同库 repair。

@@ -1,0 +1,9 @@
+{
+  "name": "abcd-experiment.abcdExperimentTag generation tags",
+  "module": "abcd-experiment",
+  "export": "abcdExperimentTag",
+  "cases": [
+    { "name": "v1 tag", "args": ["1"], "expect": "inline-v1" },
+    { "name": "v2 tag", "args": ["2"], "expect": "inline-v2" }
+  ]
+}

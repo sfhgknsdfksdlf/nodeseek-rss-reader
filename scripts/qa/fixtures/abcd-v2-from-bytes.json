@@ -1,0 +1,14 @@
+{
+  "name": "abcd-experiment.pickAbcdCutV2FromBytes bounded sequence and fallback",
+  "module": "abcd-experiment",
+  "export": "pickAbcdCutV2FromBytes",
+  "cases": [
+    { "name": "first accepted byte wins", "args": [[0, 1, 2, 3]], "expect": "A" },
+    { "name": "leading rejects are skipped", "args": [[252, 253, 1, 4]], "expect": "B" },
+    { "name": "accepts on the fourth byte", "args": [[252, 253, 254, 5]], "expect": "D_no_fts" },
+    { "name": "byte 4 maps to D", "args": [[252, 4]], "expect": "D" },
+    { "name": "all four reject falls back to D", "args": [[252, 253, 254, 255]], "expect": "D" },
+    { "name": "empty input falls back to D", "args": [[]], "expect": "D" },
+    { "name": "later accepts still count after a reject", "args": [[255, 251]], "expect": "D_no_fts" }
+  ]
+}

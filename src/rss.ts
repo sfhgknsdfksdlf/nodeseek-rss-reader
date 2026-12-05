@@ -399,9 +399,14 @@ export interface RssSyncOptions {
   // snapshot so `syncRss` does not need a separate point read. Callers that omit
   // it (queue mode) keep the standalone query.
   firstSyncDone?: boolean;
-  // Cut C of the factory A/B/C/D experiment: fetch and parse the real prefix,
-  // then return before any business write or failure diagnostic.
-  abcdCut?: "C";
+  // Prefix cut of the factory A/B/C/D experiment: fetch the real prefix, then
+  // return before any business write or failure diagnostic. C stops after the
+  // full candidate parse; C2 stops one stage earlier, before it.
+  abcdCut?: "C" | "C2";
+  // D_no_fts: run the full D path but skip this round's immediate search index
+  // (pre-mark, tokenisation/FTS writes, and restore). Background policy is
+  // unchanged; indexFailureCount stays 0 and the success state still persists.
+  skipSearchIndex?: boolean;
 }
 
 interface RssSyncResult {
@@ -410,7 +415,7 @@ interface RssSyncResult {
   insertedPosts: RssNewPost[];
   strategy: string;
   indexFailureCount: number;
-  abcdCut?: "C";
+  abcdCut?: "C" | "C2";
   timings: RssSyncTiming;
   cpu: {
     parseItemsMs: number;
@@ -424,7 +429,7 @@ export interface SafeRssSyncResult {
   insertedPosts: RssNewPost[];
   ok: boolean;
   strategy?: string;
-  abcdCut?: "C";
+  abcdCut?: "C" | "C2";
   timings?: RssSyncTiming;
   cpu?: {
     parseItemsMs: number;
@@ -443,7 +448,9 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
   const rssUrl = env.RSS_URL || "https://rss.nodeseek.com/";
   const initialSearchComplete = options?.searchComplete;
   const fetchStartedAt = Date.now();
-  const { xml, strategy, timings: fetchTimings } = await fetchRssXml(env, rssUrl, { persistFailure: options?.abcdCut !== "C" });
+  const prefixCut = options?.abcdCut === "C" || options?.abcdCut === "C2";
+  const skipSearchIndex = options?.skipSearchIndex === true;
+  const { xml, strategy, timings: fetchTimings } = await fetchRssXml(env, rssUrl, { persistFailure: !prefixCut });
   const fetchRssMs = Date.now() - fetchStartedAt;
   const chunks = splitItemChunks(xml);
   const guidExtractStartedAt = Date.now();
@@ -483,31 +490,15 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
     targetCandidates = targetCandidates.slice(0, Math.floor(maxNewPosts));
     capped = true;
   }
-  if (!useFallback) {
-    const fullParseStartedAt = Date.now();
-    const parsed: RssInsertCandidate[] = [];
-    for (const candidate of targetCandidates) {
-      const { item, guidMismatch } = parseChunkFull(candidate.chunk ?? "", candidate.guid);
-      fullParseCount++;
-      if (guidMismatch) guidMismatchCount++;
-      if (item.guid && item.title && item.link) parsed.push({ guid: item.guid, item });
-    }
-    fullParseMs += Date.now() - fullParseStartedAt;
-    targetCandidates = parsed;
-  }
-  if (guidMismatchCount > 0) console.warn("RSS GUID mismatch", JSON.stringify({ count: guidMismatchCount }));
-  if (capped) console.warn("RSS insert capped", JSON.stringify({ cap: maxNewPosts, candidates: candidateInsertCount }));
-  const parseItemsMs = guidExtractMs + fullParseMs;
-  if (options?.abcdCut === "C") {
-    // Cut C stops after the real fetch/GUID/parse prefix and before any
-    // posts, FTS, sync_state, first_sync, or diagnostic write.
+  const prefixCutResult = (cut: "C" | "C2"): RssSyncResult => {
+    const parseItemsMs = guidExtractMs + fullParseMs;
     return {
       inserted: 0,
       firstSync: false,
       insertedPosts: [],
       strategy,
       indexFailureCount: 0,
-      abcdCut: "C",
+      abcdCut: cut,
       timings: {
         fetchRssMs: fetchTimings.fetchRssMs,
         fetchFirstStrategyMs: fetchTimings.fetchFirstStrategyMs,
@@ -531,6 +522,29 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
       },
       cpu: { parseItemsMs, parseItemCount: chunks.length }
     };
+  };
+  if (options?.abcdCut === "C2") {
+    // C2 stops after dedupe/cap and before the fast-path full parse; a fallback
+    // feed already paid that parse above, so its real counts are reported.
+    return prefixCutResult("C2");
+  }
+  if (!useFallback) {
+    const fullParseStartedAt = Date.now();
+    const parsed: RssInsertCandidate[] = [];
+    for (const candidate of targetCandidates) {
+      const { item, guidMismatch } = parseChunkFull(candidate.chunk ?? "", candidate.guid);
+      fullParseCount++;
+      if (guidMismatch) guidMismatchCount++;
+      if (item.guid && item.title && item.link) parsed.push({ guid: item.guid, item });
+    }
+    fullParseMs += Date.now() - fullParseStartedAt;
+    targetCandidates = parsed;
+  }
+  if (guidMismatchCount > 0) console.warn("RSS GUID mismatch", JSON.stringify({ count: guidMismatchCount }));
+  if (capped) console.warn("RSS insert capped", JSON.stringify({ cap: maxNewPosts, candidates: candidateInsertCount }));
+  const parseItemsMs = guidExtractMs + fullParseMs;
+  if (options?.abcdCut === "C") {
+    return prefixCutResult("C");
   }
   const first = options?.firstSyncDone === undefined
     ? !(await one<{ value: string }>(env.DB.prepare("SELECT value FROM sync_state WHERE key = 'first_sync_done'")))
@@ -553,7 +567,7 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
   let insertNewCount = 0;
   let insertExistingCount = existingGuids.size;
   const batchStartedAt = Date.now();
-  const preMarkSearchIncomplete = shouldPreMarkSearchIncomplete(insertRows.length, initialSearchComplete);
+  const preMarkSearchIncomplete = !skipSearchIndex && shouldPreMarkSearchIncomplete(insertRows.length, initialSearchComplete);
   if (insertRows.length) {
     const sql = "INSERT OR IGNORE INTO posts (guid, title, link, content_html, content_text, author, board_key, published_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
     const statements = insertRows.map((row) => env.DB.prepare(sql).bind(...row.values));
@@ -580,13 +594,13 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
           published_at: item.publishedAt,
           fetched_at: values[8] as string
         });
-        insertedForIndex.push({ id: result.meta.last_row_id, title: item.title, content_text: item.contentText });
+        if (!skipSearchIndex) insertedForIndex.push({ id: result.meta.last_row_id, title: item.title, content_text: item.contentText });
       } else {
         insertExistingCount++;
       }
     }
   }
-  if (insertedForIndex.length > 0) {
+  if (!skipSearchIndex && insertedForIndex.length > 0) {
     try {
       await indexPostsForSearch(env, insertedForIndex);
     } catch (error) {
@@ -622,8 +636,8 @@ export async function safeSyncRss(env: Env, options?: RssSyncOptions): Promise<S
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("RSS sync failed", message);
-    // Cut C must leave no failure diagnostic behind; only the default path persists it.
-    if (options?.abcdCut !== "C") {
+    // Prefix cuts C/C2 must leave no failure diagnostic behind; only the default path persists it.
+    if (options?.abcdCut !== "C" && options?.abcdCut !== "C2") {
       try {
         await persistSyncFailure(env, message);
       } catch (stateError) {
