@@ -12,6 +12,7 @@ import { all, nowIso } from "./db";
 import { isValidIngestMessage, type IngestMessageV1 } from "./ingest-message";
 import { parseChunkFull, parseChunkFullHtml } from "./rss";
 import { indexPostForSearch, markSearchIndexRetryPending, recordSearchIndexError } from "./search";
+import type { AbcdStageFn } from "./abcd-stages";
 import type { Env } from "./types";
 
 export interface IngestProcessResult {
@@ -27,7 +28,8 @@ const INSERT_POST_SQL = "INSERT OR IGNORE INTO posts (guid, title, link, content
 // FTS failures do not roll back inserted posts and do not trigger a message
 // retry; the posts are already committed and complete=0 makes the maintenance
 // backfill repair them instead.
-export async function processIngestMessage(env: Env, message: IngestMessageV1): Promise<IngestProcessResult> {
+export async function processIngestMessage(env: Env, message: IngestMessageV1, stage?: AbcdStageFn): Promise<IngestProcessResult> {
+  stage?.("validate");
   if (!isValidIngestMessage(message)) {
     console.error(JSON.stringify({ event: "ingest_invalid_message" }));
     return { ok: true, inserted: 0, indexed: 0, skipped: 0 };
@@ -36,9 +38,15 @@ export async function processIngestMessage(env: Env, message: IngestMessageV1): 
   const parsedItems = [];
   const useRewriter = env.HTML_MODE === "rewriter";
   let skipped = 0;
+  let requiredFieldsChecked = false;
+  stage?.("parse_sanitize_text");
   for (const entry of message.items) {
     const parsed = useRewriter ? await parseChunkFullHtml(entry.chunk, entry.guid) : parseChunkFull(entry.chunk, entry.guid);
     const { item } = parsed;
+    if (!requiredFieldsChecked) {
+      requiredFieldsChecked = true;
+      stage?.("required_fields");
+    }
     if (!item.guid || !item.title || !item.link) {
       skipped += 1;
       console.warn(JSON.stringify({ event: "ingest_item_skipped", reason: "missing_guid_title_or_link" }));
@@ -51,17 +59,21 @@ export async function processIngestMessage(env: Env, message: IngestMessageV1): 
   }
 
   const fetchedAt = nowIso();
+  stage?.("posts_bind");
   const statements = parsedItems.map((item) =>
     env.DB.prepare(INSERT_POST_SQL).bind(item.guid, item.title, item.link, item.contentHtml, item.contentText, item.author || null, item.board || null, item.publishedAt, fetchedAt)
   );
+  stage?.("posts_batch");
   const results = await env.DB.batch(statements);
 
   let inserted = 0;
   for (const result of results) {
     if (result && result.meta.changes) inserted += 1;
   }
+  stage?.("changes");
 
   const placeholders = parsedItems.map(() => "?").join(", ");
+  stage?.("guid_reread");
   const rows = await all<{ id: number; guid: string; title: string; content_text: string }>(
     env.DB.prepare(`SELECT id, guid, title, content_text FROM posts WHERE guid IN (${placeholders})`).bind(...parsedItems.map((item) => item.guid))
   );
@@ -69,11 +81,13 @@ export async function processIngestMessage(env: Env, message: IngestMessageV1): 
   for (const row of rows) {
     if (!rowByGuid.has(row.guid)) rowByGuid.set(row.guid, row);
   }
+  stage?.("map_unique_ids");
 
   let indexed = 0;
   let indexFailures = 0;
   let firstIndexError: unknown = null;
   const indexedIds = new Set<number>();
+  stage?.("fts_build");
   for (const item of parsedItems) {
     const row = rowByGuid.get(item.guid);
     if (row === undefined) {
@@ -82,7 +96,7 @@ export async function processIngestMessage(env: Env, message: IngestMessageV1): 
     }
     if (indexedIds.has(row.id)) continue;
     try {
-      await indexPostForSearch(env, { id: row.id, title: row.title, content_text: row.content_text });
+      await indexPostForSearch(env, { id: row.id, title: row.title, content_text: row.content_text }, stage);
       indexedIds.add(row.id);
       indexed += 1;
     } catch (error) {
@@ -95,7 +109,9 @@ export async function processIngestMessage(env: Env, message: IngestMessageV1): 
     }
   }
   if (firstIndexError !== null) {
+    stage?.("error_record");
     const errorRecorded = await recordSearchIndexError(env, firstIndexError);
+    stage?.("retry_mark");
     const retryMarked = await markSearchIndexRetryPending(env);
     if (!errorRecorded || !retryMarked) {
       // Without the complete=0 repair flag the unindexed posts would stay

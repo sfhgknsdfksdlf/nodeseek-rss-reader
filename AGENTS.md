@@ -655,3 +655,15 @@ README 记录 Cloudflare Workers GitHub 集成流程：主路径无需手动建 
 **复审**：Momus **[OKAY]**；Oracle 最终 **[APPROVE WITH NOTES]**（仅 signal 日志可复核性 note，无 blocker）。
 
 **状态**：未提交/未部署；owner 决定是否在 factory 测试账号部署；部署后按设计 §6 执行同库 repair。
+
+### C2/D-no-FTS v3（2026-12-09 已实现，本地 QA 全量 PASS；未部署）
+
+**范围**：只改 factory 测试分支 + 独立测试账号；不修改 `main`/生产账号。设计：`docs/2026-12-09-abcd-v3-queue.md`。
+
+**切点**：`ABCD_EXPERIMENT` 原始精确 `"3"` 启用 inline-v3；4 字节抽取、`bytes[3] & 15` 选 16 个 slot；slots 0..10 依次为 `A`、`B_state_prelease`、`B_lease_acquire`、`B`、`C2_fetch_decode`、`C2_split`、`C2_guid_extract`、`C2_feed_dedupe`、`C2_existing_query`、`C2`、`C`（各 1/16），slots 11..15 全为 `D`（5/16）。保留 off、trim 后 `"1"`、原始精确 `"2"` 与旧映射；`" 3 "` 视为 off。v3 无 `D_no_fts`，D/Queue 一律正常即时索引。
+
+**Queue 观测**：`3 + queue` 只打 `queue-v3` 并记录 producer/consumer/notify/maintenance/裁剪/清理的嵌套 stage，不抽 cut、不短路；嵌套 stage 只复用现有 span，不新增 D1/网络/遍历，不产生逐帖日志。Queue 分级顺序 `1 → 3 → 5` 帖/消息：1 只作诊断（≈6,384 ops/day，超 6,000 目标），3 为首选（≈2,130），5 仅在 3 通过且 p95/max 不恶化时考虑。
+
+**本地 QA**：`npm run qa:abcd:async` 全量 **24/24 PASS**，2,033,080ms；v3-gate-matrix、v3-release-failed、v3-delayed-release、v3-loser、v3-queue-observation、v3-queue-producer（含 100+1 分组 partial send）、v3-queue-sync、v3-queue-consumer（含 FTS prepare 失败、repair-mark 失败重试）、v3-queue-notify（含 provider 503 + pushlog 写失败）、v3-maintenance-backfill/nonempty、v3-cleanup/prune/index-build/synthetic-probe 全部 PASS；fixtures **521/521**；11 组全部 removed/portClosed，cleanup success，duplicates 空，无 token/active workerd。最终 summary `/tmp/abcd-qa-evidence-2026-12-09T20-27-43-175Z.json`；Oracle 最终复审 **APPROVE**。
+
+**部署**：实现已获 owner 批准并落地；部署与 Queue 放行仍 owner-only，构建与最终部署分开、不重复部署；`p95 ≤ 8 ms` 不保证。状态：已实现、本地 QA PASS；未部署、未提交。

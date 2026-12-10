@@ -19,8 +19,9 @@ export interface Env {
   INGEST_ITEMS_PER_MESSAGE?: string;
   HTML_MODE?: string;
   MEASURE_CRON?: string;
-  // Owner-only A/B/C/D CPU-stage experiment switch for the factory test branch.
-  // Active only when strictly "1" in inline mode; absent/other values are off.
+  // Owner-only CPU-stage experiment switch for the factory test branch.
+  // Inline resolves exact "3" (v3), exact "2" (v2), or a trimmed "1" (v1);
+  // queue only observes "3" (`queue-v3`). Absent/other values are off.
   ABCD_EXPERIMENT?: string;
 }
 

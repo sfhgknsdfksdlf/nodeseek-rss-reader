@@ -7,6 +7,7 @@ import type { RunContext } from "./observability";
 import { D1_QUERY_LIMIT, DB_PRUNE_FINAL_QUERY_RESERVE, createQueryBudget } from "./query-budget";
 import { loadNotificationSnapshot, normalizeLegacyCursor, processNotifications } from "./subscriptions";
 import type { NotificationSnapshot } from "./subscriptions";
+import type { AbcdStageFn } from "./abcd-stages";
 import type { Env } from "./types";
 
 export const NOTIFICATION_LEASE_KEY = "notification_lease";
@@ -51,7 +52,7 @@ async function loadNotificationGate(env: Env): Promise<NotificationGate> {
   return { firstSyncDone: row?.firstDone === "1", indexState: row?.indexValue ?? null };
 }
 
-export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: RunContext): Promise<void> {
+export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: RunContext, stage?: AbcdStageFn): Promise<void> {
   void ctx;
   const startedAt = Date.now();
   run.role = "notify";
@@ -79,6 +80,7 @@ export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: 
   }
 
   let snapshot: NotificationSnapshot;
+  stage?.("notify_snapshot");
   try {
     snapshot = await loadNotificationSnapshot(env);
   } catch (error) {
@@ -89,6 +91,7 @@ export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: 
   usedQueries += 1;
 
   if (!notificationSnapshotHasWork(snapshot)) {
+    stage?.("no_sub_or_caught_up");
     run.fields.attempts = 0;
     run.fields.matches = 0;
     run.fields.skipped = 0;
@@ -98,6 +101,7 @@ export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: 
   }
 
   let leaseToken: string | null;
+  stage?.("lease_acquire");
   try {
     leaseToken = await acquireNotificationLease(env);
   } catch (error) {
@@ -115,6 +119,7 @@ export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: 
 
   try {
     let snapshotAfterLease: NotificationSnapshot;
+    stage?.("locked_snapshot");
     try {
       snapshotAfterLease = await loadNotificationSnapshot(env);
     } catch (error) {
@@ -125,6 +130,7 @@ export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: 
     usedQueries += 1;
 
     if (!notificationSnapshotHasWork(snapshotAfterLease)) {
+      stage?.("no_sub_or_caught_up");
       run.fields.attempts = 0;
       run.fields.matches = 0;
       run.fields.skipped = 0;
@@ -134,7 +140,7 @@ export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: 
     }
 
     const budget = createQueryBudget(D1_QUERY_LIMIT, DB_PRUNE_FINAL_QUERY_RESERVE, usedQueries);
-    const result = await processNotifications(env, budget, snapshotAfterLease);
+    const result = await processNotifications(env, budget, snapshotAfterLease, stage);
     run.fields.attempts = result.attempts;
     run.fields.matches = result.matches;
     run.fields.skipped = result.skipped;
@@ -144,6 +150,7 @@ export async function runNotificationCron(env: Env, ctx: ExecutionContext, run: 
     console.error("processNotifications (notify cron) failed", error instanceof Error ? error.message : String(error));
     finish("failed", "notifications");
   } finally {
+    stage?.("lease_release");
     await releaseNotificationLease(env, token);
   }
 }

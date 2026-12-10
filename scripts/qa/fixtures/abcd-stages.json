@@ -1,0 +1,12 @@
+{
+  "name": "abcd-stages.abcdStageDictionaryInfo v3 dictionary shape",
+  "module": "abcd-stages",
+  "export": "abcdStageDictionaryInfo",
+  "cases": [
+    {
+      "name": "v3 dictionary has 131 unique ids and a 33-hex-char bitmap",
+      "args": [],
+      "expect": { "version": "v3", "count": 131, "bitmapLength": 33 }
+    }
+  ]
+}

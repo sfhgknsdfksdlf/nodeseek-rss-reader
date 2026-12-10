@@ -1,0 +1,12 @@
+{
+  "name": "abcd-experiment.getAbcdQueueObservationTag queue-v3 observation only",
+  "module": "abcd-experiment",
+  "export": "getAbcdQueueObservationTag",
+  "cases": [
+    { "name": "queue with 3 observes queue-v3", "args": ["queue", "3"], "expect": "queue-v3" },
+    { "name": "inline with 3 has no queue tag", "args": ["inline", "3"] },
+    { "name": "queue with 2 has no queue tag", "args": ["queue", "2"] },
+    { "name": "queue padded 3 has no queue tag", "args": ["queue", " 3 "] },
+    { "name": "queue absent has no queue tag", "args": ["queue"] }
+  ]
+}

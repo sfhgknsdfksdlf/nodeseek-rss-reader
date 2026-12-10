@@ -14,10 +14,17 @@ export function inlineMinuteKey(nowMs: number): string {
   return Math.floor(nowMs / 60000).toString();
 }
 
-// Returns true when this invocation owns the current UTC minute. A D1 failure
-// fails open (runs the sync) because skipping is the failure mode that causes
-// an outage: a rare duplicate sync is harmless, stopped RSS is not.
-export async function claimInlineSyncMinute(env: Env, nowMs: number = Date.now()): Promise<boolean> {
+// One claim result. `failOpen` distinguishes a D1 error (run anyway) from a
+// normal duplicate, which the v3 stage instrumentation records separately.
+export interface InlineGateClaim {
+  claimed: boolean;
+  failOpen: boolean;
+}
+
+// Claims the current UTC minute. A D1 failure fails open (runs the sync)
+// because skipping is the failure mode that causes an outage: a rare duplicate
+// sync is harmless, stopped RSS is not.
+export async function claimInlineSyncMinute(env: Env, nowMs: number = Date.now()): Promise<InlineGateClaim> {
   const minute = inlineMinuteKey(nowMs);
   try {
     const result = await env.DB.prepare(
@@ -25,9 +32,9 @@ export async function claimInlineSyncMinute(env: Env, nowMs: number = Date.now()
     )
       .bind(INLINE_TICK_KEY, minute, new Date(nowMs).toISOString())
       .run();
-    return result.meta.changes !== 0;
+    return { claimed: result.meta.changes !== 0, failOpen: false };
   } catch (error) {
     console.error("inline tick claim failed", error instanceof Error ? error.message : String(error));
-    return true;
+    return { claimed: true, failOpen: true };
   }
 }

@@ -5,6 +5,7 @@ import { one } from "./db";
 import { emitRunLog } from "./observability";
 import type { RunContext } from "./observability";
 import { backfillSearchIndexes } from "./search";
+import type { AbcdStageFn } from "./abcd-stages";
 import type { Env } from "./types";
 
 // Owner-approved 5-post batch for the maintenance cron. Multi-batch runs are
@@ -35,7 +36,7 @@ async function loadMaintenanceGate(env: Env): Promise<MaintenanceGate> {
   return { indexState: row?.indexValue ?? null, searchComplete: row?.searchComplete ?? null };
 }
 
-export async function runMaintenanceCron(env: Env, ctx: ExecutionContext, run: RunContext): Promise<void> {
+export async function runMaintenanceCron(env: Env, ctx: ExecutionContext, run: RunContext, stage?: AbcdStageFn): Promise<void> {
   void ctx;
   const startedAt = Date.now();
   run.role = "maintenance";
@@ -55,6 +56,7 @@ export async function runMaintenanceCron(env: Env, ctx: ExecutionContext, run: R
 
   run.fields.indexState = gate.indexState ?? "missing";
   run.fields.searchComplete = gate.searchComplete === 1 ? 1 : 0;
+  stage?.("maintenance_eligibility");
 
   const decision = decideMaintenance(gate);
   if (decision.action === "skip") {
@@ -64,11 +66,19 @@ export async function runMaintenanceCron(env: Env, ctx: ExecutionContext, run: R
   }
 
   try {
+    stage?.("backfill_page");
     const result = await backfillSearchIndexes(env, MAINTENANCE_BACKFILL_BATCH);
+    if (result.indexed > 0) {
+      stage?.("backfill_nonempty");
+      stage?.("backfill_index_cursor");
+    } else if (result.complete) {
+      stage?.("backfill_empty_complete");
+    }
     run.fields.backfilled = result.indexed;
     run.fields.searchComplete = result.complete ? 1 : 0;
     finish("ok");
   } catch (error) {
+    stage?.("error_record");
     console.error("backfillSearchIndexes (maintenance cron) failed", error instanceof Error ? error.message : String(error));
     finish("failed", "search_backfill");
   }

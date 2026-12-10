@@ -1,0 +1,24 @@
+{
+  "name": "ingest-message.buildIngestMessages oversize items are never transported",
+  "module": "ingest-message",
+  "export": "buildIngestMessages",
+  "cases": [
+    {
+      "name": "a single item above the hard byte cap becomes oversize with no message",
+      "args": [
+        [{ "guid": "g1", "chunk": "oversize-chunk" }],
+        {
+          "syncRunId": "run-1",
+          "feedUrl": "https://rss.nodeseek.com/",
+          "enqueuedAt": "2026-11-22T00:00:00.000Z",
+          "hardBytes": 80
+        }
+      ],
+      "expect": {
+        "messages": [],
+        "oversize": [{ "guid": "g1", "chunk": "oversize-chunk" }],
+        "invalid": []
+      }
+    }
+  ]
+}

@@ -3,6 +3,9 @@ import { normalizeBoard } from "./board";
 import { sanitizePostHtml, stripHtml } from "./filters";
 import { sanitizeAndExtract } from "./html";
 import { indexPostsForSearch, markSearchIndexRetryPending, recordSearchIndexError } from "./search";
+import { isAbcdC2SideCut } from "./abcd-experiment";
+import type { AbcdCutC2Side } from "./abcd-experiment";
+import type { AbcdStageFn } from "./abcd-stages";
 import type { CronTimingSnapshot, Env, Post, RssNewPost } from "./types";
 
 export interface RssItem {
@@ -270,37 +273,50 @@ async function recordRssAttempt(env: Env, source: string, strategy: string, outc
     .run();
 }
 
-async function tryStrategy(env: Env, source: string, logMethod: string, rssUrl: string, strategy: FetchStrategy, persistFailure = true): Promise<{ ok: true; xml: string; strategy: string; fetchMs: number } | { ok: false; message: string; fetchMs: number }> {
+async function tryStrategy(env: Env, source: string, logMethod: string, rssUrl: string, strategy: FetchStrategy, persistFailure = true, stage?: AbcdStageFn): Promise<{ ok: true; xml: string; strategy: string; fetchMs: number } | { ok: false; message: string; fetchMs: number }> {
   const startedAt = Date.now();
   try {
     const res = await fetchWithStrategy(rssUrl, strategy);
+    stage?.("body_decode");
     const text = await res.text();
     const preview = text.slice(0, 120);
     if (res.ok) {
       await recordRssAttempt(env, source, strategy.name, "success", res.status, res.statusText, undefined, preview);
       return { ok: true, xml: text, strategy: strategy.name, fetchMs: Date.now() - startedAt };
     }
+    if (res.status === 503) stage?.("fetch_503");
     const message = `${logMethod}: ${res.status} ${res.statusText} ${preview}`.trim();
-    if (persistFailure) await recordRssAttempt(env, source, strategy.name, "failure", res.status, res.statusText, undefined, preview);
+    if (persistFailure) {
+      stage?.("attempt_diagnostic");
+      await recordRssAttempt(env, source, strategy.name, "failure", res.status, res.statusText, undefined, preview);
+    }
     return { ok: false, message, fetchMs: Date.now() - startedAt };
   } catch (error) {
     const messageText = error instanceof Error ? error.message : String(error);
-    if (persistFailure) await recordRssAttempt(env, source, strategy.name, "failure", undefined, undefined, messageText);
+    if (persistFailure) {
+      stage?.("attempt_diagnostic");
+      await recordRssAttempt(env, source, strategy.name, "failure", undefined, undefined, messageText);
+    }
     return { ok: false, message: `${logMethod}: ${messageText}`, fetchMs: Date.now() - startedAt };
   }
 }
 
-export async function fetchRssXml(env: Env, rssUrl: string, options?: { persistFailure?: boolean }): Promise<{ xml: string; strategy: string; timings: { fetchRssMs: number; fetchFirstStrategyMs: number; fetchRetryStrategyMs: number } }> {
+export async function fetchRssXml(env: Env, rssUrl: string, options?: { persistFailure?: boolean; stage?: AbcdStageFn }): Promise<{ xml: string; strategy: string; timings: { fetchRssMs: number; fetchFirstStrategyMs: number; fetchRetryStrategyMs: number } }> {
   const rssStrategy = rssFetchStrategies[0];
   const browserStrategy = rssFetchStrategies[1];
   const persistFailure = options?.persistFailure !== false;
+  const stage = options?.stage;
   const firstDelaySeconds = randomIntInclusive(21, 24);
   const retryDelaySeconds = randomIntInclusive(21, 24);
+  stage?.("wait_first");
   await sleep(firstDelaySeconds * 1000);
-  const rssResult = await tryStrategy(env, "sync", "rss", rssUrl, rssStrategy, persistFailure);
+  stage?.("fetch_first");
+  const rssResult = await tryStrategy(env, "sync", "rss", rssUrl, rssStrategy, persistFailure, stage);
   if (rssResult.ok) return { xml: rssResult.xml, strategy: rssResult.strategy, timings: { fetchRssMs: rssResult.fetchMs, fetchFirstStrategyMs: rssResult.fetchMs, fetchRetryStrategyMs: 0 } };
+  stage?.("wait_retry");
   await sleep(retryDelaySeconds * 1000);
-  const browserResult = await tryStrategy(env, "sync", "browser", rssUrl, browserStrategy, persistFailure);
+  stage?.("fetch_retry");
+  const browserResult = await tryStrategy(env, "sync", "browser", rssUrl, browserStrategy, persistFailure, stage);
   if (browserResult.ok) return { xml: browserResult.xml, strategy: browserResult.strategy, timings: { fetchRssMs: rssResult.fetchMs + browserResult.fetchMs, fetchFirstStrategyMs: rssResult.fetchMs, fetchRetryStrategyMs: browserResult.fetchMs } };
   const errors = [rssResult.message, browserResult.message];
   throw new Error(`RSS fetch failed. ${errors.join(" | ")}`);
@@ -400,13 +416,15 @@ export interface RssSyncOptions {
   // it (queue mode) keep the standalone query.
   firstSyncDone?: boolean;
   // Prefix cut of the factory A/B/C/D experiment: fetch the real prefix, then
-  // return before any business write or failure diagnostic. C stops after the
-  // full candidate parse; C2 stops one stage earlier, before it.
-  abcdCut?: "C" | "C2";
+  // return before any business write or failure diagnostic. The v1/v2 C/C2 cuts
+  // are joined by the v3 sub-cuts that stop at each intermediate prefix stage.
+  abcdCut?: AbcdCutC2Side;
   // D_no_fts: run the full D path but skip this round's immediate search index
   // (pre-mark, tokenisation/FTS writes, and restore). Background policy is
   // unchanged; indexFailureCount stays 0 and the success state still persists.
   skipSearchIndex?: boolean;
+  // v3 bounded nested-stage recorder (root-span attributes only).
+  stage?: AbcdStageFn;
 }
 
 interface RssSyncResult {
@@ -415,7 +433,7 @@ interface RssSyncResult {
   insertedPosts: RssNewPost[];
   strategy: string;
   indexFailureCount: number;
-  abcdCut?: "C" | "C2";
+  abcdCut?: AbcdCutC2Side;
   timings: RssSyncTiming;
   cpu: {
     parseItemsMs: number;
@@ -429,7 +447,7 @@ export interface SafeRssSyncResult {
   insertedPosts: RssNewPost[];
   ok: boolean;
   strategy?: string;
-  abcdCut?: "C" | "C2";
+  abcdCut?: AbcdCutC2Side;
   timings?: RssSyncTiming;
   cpu?: {
     parseItemsMs: number;
@@ -444,25 +462,113 @@ export function shouldPreMarkSearchIncomplete(insertRowCount: number, initialSea
   return insertRowCount > 0 && initialSearchComplete === 1;
 }
 
+interface PrefixCutParts {
+  parseItemCount: number;
+  guidExtractMs: number;
+  guidExtractCount: number;
+  fullParseMs: number;
+  fullParseCount: number;
+  guidMismatchCount: number;
+  insertExistingCount: number;
+}
+
+// Every C-side cut returns the same C-compatible synthetic success shape and
+// only reports the prefix work that actually ran; nothing is fabricated.
+function buildPrefixCutResult(
+  cut: AbcdCutC2Side,
+  strategy: string,
+  fetchTimings: { fetchRssMs: number; fetchFirstStrategyMs: number; fetchRetryStrategyMs: number },
+  startedAt: number,
+  parts: PrefixCutParts
+): RssSyncResult {
+  const parseItemsMs = parts.guidExtractMs + parts.fullParseMs;
+  return {
+    inserted: 0,
+    firstSync: false,
+    insertedPosts: [],
+    strategy,
+    indexFailureCount: 0,
+    abcdCut: cut,
+    timings: {
+      fetchRssMs: fetchTimings.fetchRssMs,
+      fetchFirstStrategyMs: fetchTimings.fetchFirstStrategyMs,
+      fetchRetryStrategyMs: fetchTimings.fetchRetryStrategyMs,
+      parseItemsMs,
+      parseItemCount: parts.parseItemCount,
+      prepareInsertMs: 0,
+      insertBindRunMs: 0,
+      insertNewCount: 0,
+      insertExistingCount: parts.insertExistingCount,
+      insertLoopMs: 0,
+      insertPostsMs: 0,
+      writeSyncStateMs: 0,
+      totalMs: Date.now() - startedAt,
+      guidExtractMs: parts.guidExtractMs,
+      guidExtractCount: parts.guidExtractCount,
+      fullParseMs: parts.fullParseMs,
+      fullParseCount: parts.fullParseCount,
+      guidMismatchCount: parts.guidMismatchCount,
+      indexFailureCount: 0
+    },
+    cpu: { parseItemsMs, parseItemCount: parts.parseItemCount }
+  };
+}
+
 export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSyncResult> {
   const rssUrl = env.RSS_URL || "https://rss.nodeseek.com/";
   const initialSearchComplete = options?.searchComplete;
   const fetchStartedAt = Date.now();
-  const prefixCut = options?.abcdCut === "C" || options?.abcdCut === "C2";
+  const prefixCut = isAbcdC2SideCut(options?.abcdCut);
   const skipSearchIndex = options?.skipSearchIndex === true;
-  const { xml, strategy, timings: fetchTimings } = await fetchRssXml(env, rssUrl, { persistFailure: !prefixCut });
-  const fetchRssMs = Date.now() - fetchStartedAt;
+  const stage = options?.stage;
+  const { xml, strategy, timings: fetchTimings } = await fetchRssXml(env, rssUrl, { persistFailure: !prefixCut, stage });
+  if (options?.abcdCut === "C2_fetch_decode") {
+    return buildPrefixCutResult("C2_fetch_decode", strategy, fetchTimings, fetchStartedAt, {
+      parseItemCount: 0,
+      guidExtractMs: 0,
+      guidExtractCount: 0,
+      fullParseMs: 0,
+      fullParseCount: 0,
+      guidMismatchCount: 0,
+      insertExistingCount: 0
+    });
+  }
   const chunks = splitItemChunks(xml);
+  stage?.("split");
+  if (options?.abcdCut === "C2_split") {
+    return buildPrefixCutResult("C2_split", strategy, fetchTimings, fetchStartedAt, {
+      parseItemCount: chunks.length,
+      guidExtractMs: 0,
+      guidExtractCount: 0,
+      fullParseMs: 0,
+      fullParseCount: 0,
+      guidMismatchCount: 0,
+      insertExistingCount: 0
+    });
+  }
   const guidExtractStartedAt = Date.now();
   const chunkGuids = chunks.map((chunk) => cheapGuid(chunk));
   const guidExtractMs = Date.now() - guidExtractStartedAt;
   const useFallback = chunkGuids.some((guid) => !guid.trim());
+  stage?.("guid_extract");
+  if (options?.abcdCut === "C2_guid_extract") {
+    return buildPrefixCutResult("C2_guid_extract", strategy, fetchTimings, fetchStartedAt, {
+      parseItemCount: chunks.length,
+      guidExtractMs,
+      guidExtractCount: chunks.length,
+      fullParseMs: 0,
+      fullParseCount: 0,
+      guidMismatchCount: 0,
+      insertExistingCount: 0
+    });
+  }
   let fullParseMs = 0;
   let fullParseCount = 0;
   let guidMismatchCount = 0;
   const seenGuids = new Set<string>();
   let candidates: RssInsertCandidate[] = [];
   if (useFallback) {
+    stage?.("fallback_full");
     const fullParseStartedAt = Date.now();
     const items = parseChunksFull(chunks);
     fullParseMs += Date.now() - fullParseStartedAt;
@@ -480,8 +586,33 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
       candidates.push({ guid, chunk });
     });
   }
+  stage?.("feed_dedupe");
+  if (options?.abcdCut === "C2_feed_dedupe") {
+    return buildPrefixCutResult("C2_feed_dedupe", strategy, fetchTimings, fetchStartedAt, {
+      parseItemCount: chunks.length,
+      guidExtractMs,
+      guidExtractCount: chunks.length,
+      fullParseMs,
+      fullParseCount,
+      guidMismatchCount,
+      insertExistingCount: 0
+    });
+  }
   const guids = candidates.map((candidate) => candidate.guid);
+  stage?.("existing_query");
   const existingGuids = await queryExistingGuids(env, guids);
+  if (options?.abcdCut === "C2_existing_query") {
+    return buildPrefixCutResult("C2_existing_query", strategy, fetchTimings, fetchStartedAt, {
+      parseItemCount: chunks.length,
+      guidExtractMs,
+      guidExtractCount: chunks.length,
+      fullParseMs,
+      fullParseCount,
+      guidMismatchCount,
+      insertExistingCount: existingGuids.size
+    });
+  }
+  stage?.("existing_filter");
   let targetCandidates = candidates.filter((candidate) => !existingGuids.has(candidate.guid));
   const candidateInsertCount = targetCandidates.length;
   const maxNewPosts = options?.maxNewPosts;
@@ -490,45 +621,22 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
     targetCandidates = targetCandidates.slice(0, Math.floor(maxNewPosts));
     capped = true;
   }
-  const prefixCutResult = (cut: "C" | "C2"): RssSyncResult => {
-    const parseItemsMs = guidExtractMs + fullParseMs;
-    return {
-      inserted: 0,
-      firstSync: false,
-      insertedPosts: [],
-      strategy,
-      indexFailureCount: 0,
-      abcdCut: cut,
-      timings: {
-        fetchRssMs: fetchTimings.fetchRssMs,
-        fetchFirstStrategyMs: fetchTimings.fetchFirstStrategyMs,
-        fetchRetryStrategyMs: fetchTimings.fetchRetryStrategyMs,
-        parseItemsMs,
-        parseItemCount: chunks.length,
-        prepareInsertMs: 0,
-        insertBindRunMs: 0,
-        insertNewCount: 0,
-        insertExistingCount: existingGuids.size,
-        insertLoopMs: 0,
-        insertPostsMs: 0,
-        writeSyncStateMs: 0,
-        totalMs: Date.now() - fetchStartedAt,
-        guidExtractMs,
-        guidExtractCount: chunks.length,
-        fullParseMs,
-        fullParseCount,
-        guidMismatchCount,
-        indexFailureCount: 0
-      },
-      cpu: { parseItemsMs, parseItemCount: chunks.length }
-    };
-  };
+  stage?.("cap_select");
   if (options?.abcdCut === "C2") {
     // C2 stops after dedupe/cap and before the fast-path full parse; a fallback
     // feed already paid that parse above, so its real counts are reported.
-    return prefixCutResult("C2");
+    return buildPrefixCutResult("C2", strategy, fetchTimings, fetchStartedAt, {
+      parseItemCount: chunks.length,
+      guidExtractMs,
+      guidExtractCount: chunks.length,
+      fullParseMs,
+      fullParseCount,
+      guidMismatchCount,
+      insertExistingCount: existingGuids.size
+    });
   }
   if (!useFallback) {
+    stage?.("candidate_parse");
     const fullParseStartedAt = Date.now();
     const parsed: RssInsertCandidate[] = [];
     for (const candidate of targetCandidates) {
@@ -539,12 +647,28 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
     }
     fullParseMs += Date.now() - fullParseStartedAt;
     targetCandidates = parsed;
+    if (fullParseCount > 0) {
+      stage?.("field_parse");
+      stage?.("html_sanitize");
+      stage?.("text_extract");
+      if (guidMismatchCount > 0) stage?.("guid_mismatch");
+      if (fullParseCount - parsed.length > 0) stage?.("invalid_candidate");
+      if (parsed.length > 0) stage?.("retained_candidate");
+    }
   }
   if (guidMismatchCount > 0) console.warn("RSS GUID mismatch", JSON.stringify({ count: guidMismatchCount }));
   if (capped) console.warn("RSS insert capped", JSON.stringify({ cap: maxNewPosts, candidates: candidateInsertCount }));
   const parseItemsMs = guidExtractMs + fullParseMs;
   if (options?.abcdCut === "C") {
-    return prefixCutResult("C");
+    return buildPrefixCutResult("C", strategy, fetchTimings, fetchStartedAt, {
+      parseItemCount: chunks.length,
+      guidExtractMs,
+      guidExtractCount: chunks.length,
+      fullParseMs,
+      fullParseCount,
+      guidMismatchCount,
+      insertExistingCount: existingGuids.size
+    });
   }
   const first = options?.firstSyncDone === undefined
     ? !(await one<{ value: string }>(env.DB.prepare("SELECT value FROM sync_state WHERE key = 'first_sync_done'")))
@@ -562,6 +686,7 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
       const { item } = candidate;
       return { item, values: [item.guid, item.title, item.link, item.contentHtml, item.contentText, item.author || null, item.board || null, item.publishedAt, nowIso()] };
     });
+  if (insertRows.length > 0) stage?.("posts_prepare_bind");
   const prepareInsertMs = Date.now() - prepareInsertStartedAt;
   let insertBindRunMs = 0;
   let insertNewCount = 0;
@@ -575,7 +700,9 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
       // Durability: complete=0 commits atomically with the posts themselves, so
       // the retry survives even when the later diagnostic writes fail.
       statements.push(env.DB.prepare("UPDATE search_index_state SET complete = 0, updated_at = ? WHERE id = 1").bind(nowIso()));
+      stage?.("fts_premark");
     }
+    stage?.("posts_batch");
     const results = await env.DB.batch(statements);
     for (let index = 0; index < insertRows.length; index++) {
       const result = results[index];
@@ -599,10 +726,11 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
         insertExistingCount++;
       }
     }
+    stage?.("posts_changes");
   }
   if (!skipSearchIndex && insertedForIndex.length > 0) {
     try {
-      await indexPostsForSearch(env, insertedForIndex);
+      await indexPostsForSearch(env, insertedForIndex, stage);
     } catch (error) {
       // One merged FTS batch rolls back only the index writes; the posts above
       // are already committed, and complete=0 lets the cron backfill repair
@@ -614,7 +742,9 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
   const insertLoopMs = Date.now() - insertStartedAt;
   if (firstIndexFailure !== null) {
     try {
+      stage?.("fts_error_record");
       await recordSearchIndexError(env, firstIndexFailure);
+      stage?.("fts_retry_mark");
       await markSearchIndexRetryPending(env);
     } catch (error) {
       console.error("search index failure persist failed", error instanceof Error ? error.message : String(error));
@@ -622,6 +752,8 @@ export async function syncRss(env: Env, options?: RssSyncOptions): Promise<RssSy
   }
   const writeStateStartedAt = Date.now();
   const restoreSearchComplete = preMarkSearchIncomplete && firstIndexFailure === null;
+  if (restoreSearchComplete) stage?.("fts_restore");
+  stage?.("sync_success");
   await persistSyncSuccess(env, strategy, restoreSearchComplete ? { restoreSearchComplete } : undefined);
   const writeSyncStateMs = Date.now() - writeStateStartedAt;
   const insertPostsMs = insertLoopMs;
@@ -636,9 +768,10 @@ export async function safeSyncRss(env: Env, options?: RssSyncOptions): Promise<S
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("RSS sync failed", message);
-    // Prefix cuts C/C2 must leave no failure diagnostic behind; only the default path persists it.
-    if (options?.abcdCut !== "C" && options?.abcdCut !== "C2") {
+    // C-side prefix cuts must leave no failure diagnostic behind; only the default path persists it.
+    if (!isAbcdC2SideCut(options?.abcdCut)) {
       try {
+        options?.stage?.("sync_failure");
         await persistSyncFailure(env, message);
       } catch (stateError) {
         console.error("RSS sync state persist failed", stateError instanceof Error ? stateError.message : String(stateError));

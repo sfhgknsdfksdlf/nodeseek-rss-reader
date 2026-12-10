@@ -2,6 +2,7 @@ import { all, nowIso, one } from "./db";
 import { budgetRemaining, consumeQuery } from "./query-budget";
 import type { QueryBudget } from "./query-budget";
 import type { Env, Post } from "./types";
+import type { AbcdStageFn } from "./abcd-stages";
 
 export const SEARCH_QUERY_MAX_UNITS = 200;
 export const SEARCH_MAX_TERMS = 10;
@@ -118,18 +119,25 @@ export function ftsPhrase(term: string): string {
   return `"${term.replaceAll('"', '""')}"`;
 }
 
-function indexStatements(env: Env, post: Pick<Post, "id" | "title" | "content_text">): D1PreparedStatement[] {
+function indexStatements(env: Env, post: Pick<Post, "id" | "title" | "content_text">, stage?: AbcdStageFn): D1PreparedStatement[] {
   const content = trigramContent(post.title, post.content_text);
-  return [
-    env.DB.prepare("DELETE FROM posts_search_trigram WHERE rowid = ?").bind(post.id),
-    env.DB.prepare("DELETE FROM posts_search_bigrams WHERE rowid = ?").bind(post.id),
-    env.DB.prepare("INSERT INTO posts_search_trigram(rowid, body) VALUES (?, ?)").bind(post.id, content),
-    env.DB.prepare("INSERT INTO posts_search_bigrams(rowid, tok) VALUES (?, ?)").bind(post.id, bigramTokens(content).join(" "))
-  ];
+  // Mark only the operations actually attempted. The first prepare can fail
+  // before the bigram input is ever computed, so the bitmap must not claim
+  // fts_input_bigram in that case.
+  stage?.("fts_sql_prepare");
+  const deleteTrigram = env.DB.prepare("DELETE FROM posts_search_trigram WHERE rowid = ?").bind(post.id);
+  const deleteBigrams = env.DB.prepare("DELETE FROM posts_search_bigrams WHERE rowid = ?").bind(post.id);
+  const insertTrigram = env.DB.prepare("INSERT INTO posts_search_trigram(rowid, body) VALUES (?, ?)").bind(post.id, content);
+  stage?.("fts_input_bigram");
+  const bigrams = bigramTokens(content).join(" ");
+  const insertBigrams = env.DB.prepare("INSERT INTO posts_search_bigrams(rowid, tok) VALUES (?, ?)").bind(post.id, bigrams);
+  return [deleteTrigram, deleteBigrams, insertTrigram, insertBigrams];
 }
 
-export async function indexPostForSearch(env: Env, post: Pick<Post, "id" | "title" | "content_text">): Promise<void> {
-  await env.DB.batch(indexStatements(env, post));
+export async function indexPostForSearch(env: Env, post: Pick<Post, "id" | "title" | "content_text">, stage?: AbcdStageFn): Promise<void> {
+  const statements = indexStatements(env, post, stage);
+  stage?.("fts_batch");
+  await env.DB.batch(statements);
 }
 
 /**
@@ -137,9 +145,10 @@ export async function indexPostForSearch(env: Env, post: Pick<Post, "id" | "titl
  * together on failure, so callers keep the inserted posts and let `complete=0`
  * drive the resumable backfill instead of indexing per post.
  */
-export async function indexPostsForSearch(env: Env, posts: Array<Pick<Post, "id" | "title" | "content_text">>): Promise<void> {
-  const statements = posts.flatMap((post) => indexStatements(env, post));
+export async function indexPostsForSearch(env: Env, posts: Array<Pick<Post, "id" | "title" | "content_text">>, stage?: AbcdStageFn): Promise<void> {
+  const statements = posts.flatMap((post) => indexStatements(env, post, stage));
   if (!statements.length) return;
+  stage?.("fts_batch");
   await env.DB.batch(statements);
 }
 
@@ -194,10 +203,11 @@ export interface SearchBackfillResult {
  * checkpoint/complete semantics. Callers that omit it keep the 20-post cron
  * backfill used by the inline sync path.
  */
-export async function backfillSearchIndexes(env: Env, batchSize: number = SEARCH_BACKFILL_BATCH): Promise<SearchBackfillResult> {
+export async function backfillSearchIndexes(env: Env, batchSize: number = SEARCH_BACKFILL_BATCH, stage?: AbcdStageFn): Promise<SearchBackfillResult> {
   const state = await one<{ last_post_id: number; complete: number }>(env.DB.prepare("SELECT last_post_id, complete FROM search_index_state WHERE id = 1"));
   if (state?.complete === 1) return { indexed: 0, complete: true, lastPostId: state?.last_post_id ?? 0 };
   const lastPostId = state?.last_post_id ?? 0;
+  stage?.("backfill_page");
   const posts = await all<Pick<Post, "id" | "title" | "content_text">>(
     env.DB.prepare("SELECT id, title, content_text FROM posts WHERE id > ? ORDER BY id ASC LIMIT ?").bind(lastPostId, batchSize)
   );
@@ -210,13 +220,16 @@ export async function backfillSearchIndexes(env: Env, batchSize: number = SEARCH
       "UPDATE search_index_state SET complete = 1, updated_at = ? WHERE id = 1 AND last_post_id = ? AND NOT EXISTS (SELECT 1 FROM posts WHERE id > ?)"
     ).bind(nowIso(), lastPostId, lastPostId).run();
     const isComplete = completed.meta.changes === 1;
+    if (isComplete) stage?.("backfill_empty_complete");
     return { indexed: 0, complete: isComplete, lastPostId };
   }
   const maxId = posts[posts.length - 1]?.id ?? lastPostId;
+  stage?.("backfill_nonempty");
   const statements = posts.flatMap((post) => indexStatements(env, post));
   statements.push(
     env.DB.prepare("INSERT INTO search_index_state (id, last_post_id, complete, updated_at) VALUES (1, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET last_post_id = excluded.last_post_id, complete = 0, updated_at = excluded.updated_at").bind(maxId, nowIso())
   );
   await env.DB.batch(statements);
+  stage?.("backfill_index_cursor");
   return { indexed: posts.length, complete: false, lastPostId: maxId };
 }

@@ -7,6 +7,7 @@ import type { QueryBudget } from "./query-budget";
 import { validatePatternInput } from "./rule-import";
 import { runtimeSettings } from "./settings";
 import type { RuntimeSettings } from "./settings";
+import type { AbcdStageFn } from "./abcd-stages";
 import type { Env, RssNewPost, Subscription, User } from "./types";
 
 export const NOTIFICATION_ATTEMPT_LIMIT = 20;
@@ -168,12 +169,14 @@ function cursorUpserts(env: Env, cursor: NotificationCursor): D1PreparedStatemen
   );
 }
 
-async function persistNotificationCursor(env: Env, cursor: NotificationCursor, budget: QueryBudget): Promise<void> {
+async function persistNotificationCursor(env: Env, cursor: NotificationCursor, budget: QueryBudget, stage?: AbcdStageFn): Promise<void> {
+  stage?.("cursor_commit");
   consumeQuery(budget);
   await env.DB.batch(cursorUpserts(env, cursor));
 }
 
-export async function initializeNotificationCursor(env: Env): Promise<void> {
+export async function initializeNotificationCursor(env: Env, stage?: AbcdStageFn): Promise<void> {
+  stage?.("first_cursor_init");
   const row = await one<{ maxPostId: number | null }>(env.DB.prepare("SELECT MAX(id) AS maxPostId FROM posts"));
   await env.DB.batch(cursorUpserts(env, { postId: (row?.maxPostId ?? 0) + 1, subscriptionId: 0, channel: "" }));
 }
@@ -236,7 +239,8 @@ async function loadPushStatuses(env: Env, posts: NotificationPostRow[]): Promise
 export async function processNotifications(
   env: Env,
   budget: QueryBudget,
-  snapshot?: NotificationSnapshot
+  snapshot?: NotificationSnapshot,
+  stage?: AbcdStageFn
 ): Promise<{
   attempts: number;
   matches: number;
@@ -253,6 +257,7 @@ export async function processNotifications(
   if (snapshot) {
     current = snapshot;
   } else {
+    stage?.("notify_snapshot");
     consumeQuery(budget);
     current = await loadNotificationSnapshot(env);
   }
@@ -262,8 +267,9 @@ export async function processNotifications(
   const excludedGuids = new Set(normalized.excludedGuids ?? []);
 
   if (!normalized.cursorPresent) {
+    stage?.("first_cursor_init");
     const bootstrapCursor: NotificationCursor = { postId: maxPostId + 1, subscriptionId: 0, channel: "" };
-    await persistNotificationCursor(env, bootstrapCursor, budget);
+    await persistNotificationCursor(env, bootstrapCursor, budget, stage);
     return { attempts: 0, matches: 0, skipped: 0, cursorPostId: bootstrapCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: bootstrapCursor };
   }
 
@@ -275,22 +281,25 @@ export async function processNotifications(
   const hasSubscriptions = normalized.firstSubId !== null;
 
   if (!hasSubscriptions) {
+    stage?.("no_sub_or_caught_up");
     const catchupTarget = maxPostId + 1;
     if (storedCursor.postId < catchupTarget) {
       const advancedCursor: NotificationCursor = { postId: catchupTarget, subscriptionId: 0, channel: "" };
-      await persistNotificationCursor(env, advancedCursor, budget);
+      await persistNotificationCursor(env, advancedCursor, budget, stage);
       return { attempts: 0, matches: 0, skipped: 0, cursorPostId: advancedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: advancedCursor };
     }
     if (legacyAdjusted) {
-      await persistNotificationCursor(env, storedCursor, budget);
+      await persistNotificationCursor(env, storedCursor, budget, stage);
     }
     return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor };
   }
 
   if (storedCursor.postId > maxPostId) {
+    stage?.("no_sub_or_caught_up");
     return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor };
   }
 
+  stage?.("posts_subs_read");
   consumeQuery(budget);
   const posts = await all<NotificationPostRow>(
     env.DB.prepare(
@@ -301,6 +310,7 @@ export async function processNotifications(
     return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor };
   }
 
+  stage?.("pushlog_dedupe");
   consumeQuery(budget);
   const pushStatuses = await loadPushStatuses(env, posts);
 
@@ -323,6 +333,7 @@ export async function processNotifications(
     if (!cachedSettings) {
       // Charge the settings read before it happens so the ledger stays an
       // upper bound; a failed consume happens before any settings/send work.
+      stage?.("settings");
       consumeQuery(budget);
       cachedSettings = await runtimeSettings(env);
     }
@@ -348,6 +359,7 @@ export async function processNotifications(
     const channelStart = isResumePost ? resumeChannel : "";
 
     if (subPageStart !== startSubId) {
+      stage?.("posts_subs_read");
       consumeQuery(budget);
       subPage = await all<NotificationSubRow>(
         env.DB.prepare(`SELECT s.id, s.user_id, s.pattern, s.send_email, s.send_telegram, s.created_at, s.updated_at, u.username, u.email, u.telegram_chat_id, u.telegram_bind_code, u.telegram_bind_code_expires_at
@@ -380,8 +392,10 @@ export async function processNotifications(
           break outer;
         }
         matchUnits += 1;
+        stage?.("compile");
         const segments = compiledSegmentsFor(subRow, compileTimings);
         if (!segments) continue;
+        stage?.("match");
         const matchStartedAt = Date.now();
         const matched = matchChainedRule(segments, haystack);
         matchMs += Date.now() - matchStartedAt;
@@ -426,6 +440,7 @@ export async function processNotifications(
         if (budgetRemaining(budget) < 2) {
           // Reserve one query for the log write and one for the final cursor
           // persist. Sending without the log slot would replay this delivery.
+          stage?.("budget_skip");
           cursor = { postId: postRow.id, subscriptionId: subRow.id, channel: channelIndex === 0 ? "" : channel };
           cursorDirty = true;
           break outer;
@@ -435,9 +450,13 @@ export async function processNotifications(
 
         const settings = await getSettings();
         const result = channel === "email"
-          ? await sendBrevo(env, user, sub, post, settings)
-          : await sendTelegram(env, user, sub, post, settings);
+          ? await sendBrevo(env, user, sub, post, settings, stage)
+          : await sendTelegram(env, user, sub, post, settings, stage);
 
+        // The external failure happened before the log write. Mark it now so a
+        // failed diagnostic write cannot erase the fact that delivery failed.
+        if (result.status === "failed") stage?.("external_failure");
+        stage?.("pushlog_write");
         await recordPushLog(env, subRow.user_id, subRow.id, postRow.guid, channel, result.status, result.error);
         pushStatuses.set(key, result.status);
 
@@ -464,9 +483,10 @@ export async function processNotifications(
 
   if (cursorDirty) {
     if (budgetRemaining(budget) < 1) {
+      stage?.("budget_skip");
       console.warn("notification_cursor_persist_skipped_no_budget");
     } else {
-      await persistNotificationCursor(env, cursor, budget);
+      await persistNotificationCursor(env, cursor, budget, stage);
     }
   }
   return { attempts, matches, skipped, cursorPostId: cursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor };

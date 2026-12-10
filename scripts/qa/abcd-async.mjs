@@ -31,6 +31,7 @@ const D1_DATABASE_NAME = "nodeseek-rss-reader";
 const D1_DATABASE_ID = "local-abcd-qa";
 
 const SYNC_CRON = "*/1 * * * *";
+const NOTIFY_CRON = "* * * * *";
 const MAINTENANCE_CRON = "0-59 * * * *";
 const DEFAULT_STAGE = "full";
 
@@ -116,6 +117,472 @@ function attrMap(receipt) {
   return map;
 }
 
+const STAGE_ATTR_KEYS = ["nd.abcd_stage_dict", "nd.abcd_stage_last", "nd.abcd_stage_bitmap"];
+const stageDictCache = new Map();
+
+function stageIds(ids) {
+  return [...ids];
+}
+
+const V3_INLINE_CUTS = [
+  "A",
+  "B_state_prelease",
+  "B_lease_acquire",
+  "B",
+  "C2_fetch_decode",
+  "C2_split",
+  "C2_guid_extract",
+  "C2_feed_dedupe",
+  "C2_existing_query",
+  "C2",
+  "C",
+  "D"
+];
+
+const V3_PRE_LEASE = stageIds(["route", "gate_win", "state_read", "settings_read", "size_probe", "cap_decision"]);
+const V3_LEASE = stageIds([...V3_PRE_LEASE, "lease_acquire"]);
+const V3_LEASE_SNAPSHOT = stageIds([...V3_LEASE, "postlease_snapshot"]);
+const V3_LEASE_RSS = stageIds([...V3_LEASE_SNAPSHOT, "wait_first", "fetch_first", "body_decode"]);
+const V3_TAIL = stageIds(["finally_release", "release_direct"]);
+const V3_C2_SPLIT = stageIds([...V3_LEASE_RSS, "split"]);
+const V3_C2_GUID = stageIds([...V3_C2_SPLIT, "guid_extract"]);
+const V3_C2_FEED = stageIds([...V3_C2_GUID, "feed_dedupe"]);
+const V3_C2_EXISTING = stageIds([...V3_C2_FEED, "existing_query"]);
+const V3_C2_CAP = stageIds([...V3_C2_EXISTING, "existing_filter", "cap_select"]);
+const V3_C_PARSED = stageIds([
+  ...V3_C2_CAP,
+  "candidate_parse",
+  "field_parse",
+  "html_sanitize",
+  "text_extract",
+  "retained_candidate"
+]);
+
+const V3_CUT_STAGES = {
+  A: { ids: stageIds(["route", "gate_win"]), last: "gate_win" },
+  B_state_prelease: { ids: V3_PRE_LEASE, last: "cap_decision" },
+  B_lease_acquire: { ids: stageIds([...V3_LEASE, ...V3_TAIL]), last: "release_direct" },
+  B: { ids: stageIds([...V3_LEASE_SNAPSHOT, ...V3_TAIL]), last: "release_direct" },
+  C2_fetch_decode: { ids: stageIds([...V3_LEASE_RSS, ...V3_TAIL]), last: "release_direct" },
+  C2_split: { ids: stageIds([...V3_C2_SPLIT, ...V3_TAIL]), last: "release_direct" },
+  C2_guid_extract: { ids: stageIds([...V3_C2_GUID, ...V3_TAIL]), last: "release_direct" },
+  C2_feed_dedupe: { ids: stageIds([...V3_C2_FEED, ...V3_TAIL]), last: "release_direct" },
+  C2_existing_query: { ids: stageIds([...V3_C2_EXISTING, ...V3_TAIL]), last: "release_direct" },
+  C2: { ids: stageIds([...V3_C2_CAP, ...V3_TAIL]), last: "release_direct" },
+  C: { ids: stageIds([...V3_C_PARSED, ...V3_TAIL]), last: "release_direct" },
+  D: {
+    ids: stageIds([
+      ...V3_C_PARSED,
+      "posts_prepare_bind",
+      "fts_premark",
+      "posts_batch",
+      "posts_changes",
+      "fts_input_bigram",
+      "fts_sql_prepare",
+      "fts_batch",
+      "fts_restore",
+      "sync_success",
+      "prefix_budget",
+      "notify_snapshot",
+      "first_cursor_init",
+      "cursor_commit",
+      "refresh_before_claim",
+      "cleanup_gate",
+      "timing_decision",
+      "timing_sampled",
+      "prune_admit",
+      "bg_plan",
+      ...V3_TAIL
+    ]),
+    last: "release_direct"
+  }
+};
+
+const V3_QUEUE_PRODUCER_STAGES = {
+  ids: stageIds([
+    "fetch",
+    "split",
+    "cheap_guid",
+    "unique_feed",
+    "first_state",
+    "probe_existing",
+    "pack_utf8",
+    "bootstrap_or_normal_select",
+    "released_filter",
+    "cap",
+    "send_groups",
+    "send_batch",
+    "sync_status"
+  ]),
+  last: "sync_status"
+};
+
+const V3_QUEUE_CONSUMER_STAGES = {
+  ids: stageIds([
+    "validate",
+    "parse_sanitize_text",
+    "required_fields",
+    "posts_bind",
+    "posts_batch",
+    "changes",
+    "guid_reread",
+    "map_unique_ids",
+    "fts_build",
+    "fts_sql_prepare",
+    "fts_input_bigram",
+    "fts_batch",
+    "ack_or_retry"
+  ]),
+  last: "ack_or_retry"
+};
+
+const V3_QUEUE_NOTIFY_STAGES = {
+  ids: stageIds([
+    "notify_snapshot",
+    "lease_acquire",
+    "locked_snapshot",
+    "first_cursor_init",
+    "cursor_commit",
+    "lease_release"
+  ]),
+  last: "lease_release"
+};
+
+const V3_MAINTENANCE_BACKFILL_STAGES = {
+  ids: stageIds(["maintenance_eligibility", "backfill_page", "backfill_empty_complete"]),
+  last: "backfill_empty_complete"
+};
+
+const V3_CLEANUP_STAGES = {
+  ids: stageIds([
+    ...V3_CUT_STAGES.D.ids,
+    "cleanup_settings",
+    "cleanup_rss_attempts",
+    "cleanup_read_states",
+    "cleanup_push_logs",
+    "cleanup_admin_sessions",
+    "cleanup_user_sessions",
+    "cleanup_stamp"
+  ]),
+  last: "release_direct"
+};
+
+// A real queue-mode sync round through runScheduled: the producer runs inside
+// the scheduled prefix (state/lease), then the scheduler tail (cleanup/timing/
+// prune admission/release) executes after the enqueue.
+const V3_QUEUE_SYNC_STAGES = {
+  ids: stageIds([
+    "state_read",
+    "shared_state",
+    "settings_read",
+    "size_probe",
+    "cap_decision",
+    "lease_acquire",
+    "shared_lease",
+    "postlease_snapshot",
+    "fetch",
+    "split",
+    "cheap_guid",
+    "unique_feed",
+    "first_state",
+    "probe_existing",
+    "pack_utf8",
+    "bootstrap_or_normal_select",
+    "released_filter",
+    "cap",
+    "send_groups",
+    "send_batch",
+    "sync_status",
+    "prefix_budget",
+    "refresh_before_claim",
+    "cleanup_gate",
+    "timing_decision",
+    "timing_sampled",
+    "prune_admit",
+    "bg_plan",
+    "finally_release",
+    "release_direct"
+  ]),
+  last: "release_direct"
+};
+
+// First-sync (empty snapshot) and repair (invalid window start) both persist a
+// snapshot before selecting bootstrap targets.
+const V3_QUEUE_PRODUCER_FIRST_SYNC_STAGES = {
+  // A first-sync snapshot that is neither complete nor expired takes the
+  // bootstrap path directly: no released-GUID filter runs in that branch.
+  ids: stageIds([
+    ...V3_QUEUE_PRODUCER_STAGES.ids.filter((id) => id !== "released_filter"),
+    "snapshot_write_or_repair"
+  ]),
+  last: "sync_status"
+};
+
+// Direct partial-send probe: only send_batch is attempted; the first group is
+// preserved and the second group fails.
+const V3_QUEUE_SEND_PARTIAL_STAGES = {
+  ids: stageIds(["send_batch"]),
+  last: "send_batch"
+};
+
+// A single oversize item is recorded and never transported, so no send stages.
+const V3_QUEUE_PRODUCER_OVERSIZE_STAGES = {
+  ids: stageIds([
+    "fetch",
+    "split",
+    "cheap_guid",
+    "unique_feed",
+    "first_state",
+    "probe_existing",
+    "pack_utf8",
+    "bootstrap_or_normal_select",
+    "released_filter",
+    "cap",
+    "oversize",
+    "sync_status"
+  ]),
+  last: "sync_status"
+};
+
+// The consumer marks fts_batch once an index attempt starts, then records the
+// error and the complete=0 retry flag before ACKing the repair mark.
+const V3_QUEUE_CONSUMER_FTS_FAIL_STAGES = {
+  ids: stageIds([
+    "validate",
+    "parse_sanitize_text",
+    "required_fields",
+    "posts_bind",
+    "posts_batch",
+    "changes",
+    "guid_reread",
+    "map_unique_ids",
+    "fts_build",
+    "fts_sql_prepare",
+    "fts_input_bigram",
+    "fts_batch",
+    "error_record",
+    "retry_mark",
+    "ack_or_retry"
+  ]),
+  last: "ack_or_retry"
+};
+
+// First FTS prepare failure: fts_sql_prepare was attempted, but the bigram
+// input and batch must not be marked.
+const V3_QUEUE_CONSUMER_FTS_PREPARE_FAIL_STAGES = {
+  ids: stageIds([
+    "validate",
+    "parse_sanitize_text",
+    "required_fields",
+    "posts_bind",
+    "posts_batch",
+    "changes",
+    "guid_reread",
+    "map_unique_ids",
+    "fts_build",
+    "fts_sql_prepare",
+    "error_record",
+    "retry_mark",
+    "ack_or_retry"
+  ]),
+  last: "ack_or_retry"
+};
+
+// Missing title/link: required_fields is checked, then the item is skipped
+// before any posts/FTS work, so fts_batch is absent.
+const V3_QUEUE_CONSUMER_MISSING_STAGES = {
+  ids: stageIds(["validate", "parse_sanitize_text", "required_fields", "ack_or_retry"]),
+  last: "ack_or_retry"
+};
+
+// Empty items fail the envelope validator before field parsing.
+const V3_QUEUE_CONSUMER_INVALID_STAGES = {
+  ids: stageIds(["validate", "ack_or_retry"]),
+  last: "ack_or_retry"
+};
+
+// A subscribed new post with both channels enabled but no provider configured:
+// both sends are skipped (no external request, no channel_send), push logs are
+// written, and the cursor advances past the post.
+const V3_QUEUE_NOTIFY_SUBSCRIBED_STAGES = {
+  ids: stageIds([
+    "notify_snapshot",
+    "lease_acquire",
+    "locked_snapshot",
+    "posts_subs_read",
+    "pushlog_dedupe",
+    "settings",
+    "compile",
+    "match",
+    "pushlog_write",
+    "cursor_commit",
+    "lease_release"
+  ]),
+  last: "lease_release"
+};
+
+// Disabled channels stop after matching, so the 500-match unit boundary runs
+// without any channel send or push-log write.
+const V3_QUEUE_NOTIFY_MATCH_STAGES = {
+  ids: stageIds([
+    "notify_snapshot",
+    "lease_acquire",
+    "locked_snapshot",
+    "posts_subs_read",
+    "pushlog_dedupe",
+    "compile",
+    "match",
+    "cursor_commit",
+    "lease_release"
+  ]),
+  last: "lease_release"
+};
+
+// A configured Brevo endpoint returns 503 locally: channel_send and
+// external_failure are both recorded, the failed push log is written, and the
+// cursor remains on the failed channel.
+const V3_QUEUE_NOTIFY_PROVIDER_FAIL_STAGES = {
+  ids: stageIds([
+    "notify_snapshot",
+    "lease_acquire",
+    "locked_snapshot",
+    "posts_subs_read",
+    "pushlog_dedupe",
+    "settings",
+    "compile",
+    "match",
+    "channel_send",
+    "external_failure",
+    "pushlog_write",
+    "cursor_commit",
+    "lease_release"
+  ]),
+  last: "lease_release"
+};
+
+// The push-log write itself fails after the provider 503. external_failure must
+// already be marked; no cursor_commit is allowed.
+const V3_QUEUE_NOTIFY_PUSHLOG_FAIL_STAGES = {
+  ids: stageIds([
+    "notify_snapshot",
+    "lease_acquire",
+    "locked_snapshot",
+    "posts_subs_read",
+    "pushlog_dedupe",
+    "settings",
+    "compile",
+    "match",
+    "channel_send",
+    "external_failure",
+    "pushlog_write",
+    "lease_release"
+  ]),
+  last: "lease_release"
+};
+
+const V3_MAINTENANCE_NONEMPTY_STAGES = {
+  ids: stageIds(["maintenance_eligibility", "backfill_page", "backfill_nonempty", "backfill_index_cursor"]),
+  last: "backfill_index_cursor"
+};
+
+const V3_PRUNE_DELETE_STAGES = {
+  ids: stageIds(["index_size_check", "candidate_page", "reserve", "delete_batch", "cursor_state"]),
+  last: "cursor_state"
+};
+
+const V3_D_RELEASE_FAILED_STAGES = {
+  ids: stageIds([...V3_CUT_STAGES.D.ids.filter((id) => id !== "release_direct"), "release_failed"]),
+  last: "release_failed"
+};
+
+// The background chain must finish before the lease is released; the final
+// stage is release_delayed, never release_direct.
+const V3_DELAYED_RELEASE_STAGES = {
+  ids: stageIds([
+    ...V3_CUT_STAGES.D.ids.filter(
+      (id) => id !== "release_direct" && id !== "fts_premark" && id !== "fts_restore" && id !== "first_cursor_init"
+    ),
+    "no_sub_or_caught_up",
+    "backfill_page",
+    "backfill_index_cursor",
+    "backfill_nonempty",
+    "release_delayed"
+  ]),
+  last: "release_delayed"
+};
+
+async function stageDictionary(group) {
+  const cached = stageDictCache.get(group.label);
+  if (cached) return cached;
+  const result = await control(group, "/__qa/stage-dict");
+  expect(result.status === 200, `stage-dict failed for ${group.label}: HTTP ${result.status} ${truncate(result.text)}`);
+  expect(result.body && Array.isArray(result.body.ids), `stage-dict payload malformed: ${truncate(result.text)}`);
+  expect(result.body.version === "v3", `stage-dict version ${result.body.version} != v3`);
+  stageDictCache.set(group.label, result.body);
+  return result.body;
+}
+
+function stageBitmap(ids, dictionary) {
+  const nibbles = new Array(dictionary.bitmapLength).fill(0);
+  for (const id of ids) {
+    const index = dictionary.ids.indexOf(id);
+    expect(index >= 0, `unknown stage id ${id} for dictionary ${dictionary.version}`);
+    nibbles[Math.floor(index / 4)] |= 1 << (index % 4);
+  }
+  return nibbles.map((nibble) => nibble.toString(16)).join("");
+}
+
+async function assertStageAttrsFrom(group, label, spanAttributes, expected) {
+  const dictionary = await stageDictionary(group);
+  const attrs = attrMap({ spanAttributes });
+  const present = STAGE_ATTR_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(attrs, key));
+  expect(present.length === STAGE_ATTR_KEYS.length, `${label} missing stage attrs: ${JSON.stringify(present)}`);
+  expect(attrs["nd.abcd_stage_dict"] === dictionary.version, `${label} stage dict ${attrs["nd.abcd_stage_dict"]} != ${dictionary.version}`);
+  expect(attrs["nd.abcd_stage_last"] === expected.last, `${label} stage last ${attrs["nd.abcd_stage_last"]} != ${expected.last}`);
+  const actual = attrs["nd.abcd_stage_bitmap"];
+  expect(typeof actual === "string" && actual.length === dictionary.bitmapLength, `${label} stage bitmap length ${actual && actual.length} != ${dictionary.bitmapLength}`);
+  const hasBit = (id) => {
+    const index = dictionary.ids.indexOf(id);
+    return index >= 0 && (Number.parseInt(actual[Math.floor(index / 4)], 16) & (1 << (index % 4))) !== 0;
+  };
+  const wanted = stageBitmap(expected.ids, dictionary);
+  if (actual !== wanted) {
+    const missing = expected.ids.filter((id) => !hasBit(id));
+    const extras = dictionary.ids.filter((id) => hasBit(id) && !expected.ids.includes(id));
+    throw new Error(`${label} stage bitmap ${actual} != ${wanted} (last=${expected.last}, missing=${JSON.stringify(missing)}, extra=${JSON.stringify(extras)})`);
+  }
+  return { dictionary, bitmap: actual, last: expected.last };
+}
+
+async function assertStageAttrs(group, round, expected) {
+  return assertStageAttrsFrom(group, round.roundId, round.receipt.spanAttributes, expected);
+}
+
+async function assertStageContainsFrom(group, label, spanAttributes, required, forbidden = []) {
+  const dictionary = await stageDictionary(group);
+  const attrs = attrMap({ spanAttributes });
+  const present = STAGE_ATTR_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(attrs, key));
+  expect(present.length === STAGE_ATTR_KEYS.length, `${label} missing stage attrs: ${JSON.stringify(present)}`);
+  expect(attrs["nd.abcd_stage_dict"] === dictionary.version, `${label} stage dict ${attrs["nd.abcd_stage_dict"]} != ${dictionary.version}`);
+  const actual = attrs["nd.abcd_stage_bitmap"];
+  expect(typeof actual === "string" && actual.length === dictionary.bitmapLength, `${label} stage bitmap length ${actual && actual.length} != ${dictionary.bitmapLength}`);
+  const hasBit = (id) => {
+    const index = dictionary.ids.indexOf(id);
+    return index >= 0 && (Number.parseInt(actual[Math.floor(index / 4)], 16) & (1 << (index % 4))) !== 0;
+  };
+  const missing = required.filter((id) => !hasBit(id));
+  const unexpected = forbidden.filter((id) => hasBit(id));
+  expect(missing.length === 0, `${label} stage bitmap missing ${JSON.stringify(missing)} (last=${attrs["nd.abcd_stage_last"]})`);
+  expect(unexpected.length === 0, `${label} stage bitmap unexpectedly has ${JSON.stringify(unexpected)} (last=${attrs["nd.abcd_stage_last"]})`);
+  return { bitmap: actual, last: attrs["nd.abcd_stage_last"] };
+}
+
+function assertNoStageAttrs(round) {
+  const attrs = attrMap(round.receipt);
+  const present = STAGE_ATTR_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(attrs, key));
+  expect(present.length === 0, `${round.roundId} unexpected stage attrs: ${JSON.stringify(present)}`);
+}
+
 // The suite must not overlap the UTC 23:30–00:00 capacity-prune window.
 function assertNotPruneWindow() {
   const now = new Date();
@@ -149,6 +616,19 @@ function repairItem(guid, title, body) {
   );
 }
 
+// One item whose chunk exceeds INGEST_HARD_BYTES (120KiB): the producer must
+// record it as oversize and never transport it.
+function oversizeFeedItem(roundId) {
+  const guid = `qa-${roundId}-oversize`;
+  const safeGuid = guid.replace(/[<>&"]/g, "");
+  return (
+    `<item><guid isPermaLink="false">${safeGuid}</guid><title>QA ${roundId} oversize</title>` +
+    `<link>https://example.com/${encodeURIComponent(safeGuid)}</link>` +
+    `<description>${"x".repeat(130000)}</description>` +
+    `<pubDate>Wed, 04 Dec 2024 00:00:00 GMT</pubDate><author>qa</author></item>`
+  );
+}
+
 function repairFeedItems(includeI1) {
   const u1 = `repair-u1-${RUN_STAMP}`;
   const u2 = `repair-u2-${RUN_STAMP}`;
@@ -171,6 +651,12 @@ function feedXml(roundId, mode) {
     items = feedItem(`qa-${roundId}-1`, roundId, 1) + feedItem(`qa-${roundId}-2`, roundId, 2);
   } else if (mode === "fallback") {
     items = invalid + feedItem(`qa-${roundId}`, roundId, 0);
+  } else if (mode === "oversize") {
+    items = oversizeFeedItem(roundId);
+  } else if (mode.startsWith("multi:")) {
+    const count = Number(mode.slice("multi:".length));
+    if (!Number.isSafeInteger(count) || count < 1 || count > 20) throw new Error(`invalid multi feed count: ${mode}`);
+    items = Array.from({ length: count }, (_value, index) => feedItem(`qa-${roundId}-${index}`, roundId, index)).join("");
   } else if (mode === "repair-gap") {
     items = repairFeedItems(false);
   } else if (mode === "repair-r2") {
@@ -577,8 +1063,11 @@ async function control(group, pathname, params = {}, timeoutMs = CONTROL_TIMEOUT
   return { status: response.status, body, text };
 }
 
-async function seedDefault(group) {
-  const result = await control(group, "/__qa/seed", { mode: "default" });
+async function seedDefault(group, options = {}) {
+  const params = { mode: "default" };
+  if (options.cleanupDue) params.cleanupDue = "1";
+  if (options.resetCursor) params.resetCursor = "1";
+  const result = await control(group, "/__qa/seed", params);
   expect(result.status === 200, `seed default failed for ${group.label}: HTTP ${result.status} ${truncate(result.text)}`);
   return result.body;
 }
@@ -599,6 +1088,50 @@ async function seedFirstSync(group) {
   const result = await control(group, "/__qa/seed", { mode: "first-sync" });
   expect(result.status === 200, `seed first-sync failed for ${group.label}: HTTP ${result.status} ${truncate(result.text)}`);
   return result.body;
+}
+
+async function seedFirstSyncRepair(group, guid) {
+  const result = await control(group, "/__qa/seed", { mode: "first-sync-repair", guid });
+  expect(result.status === 200, `seed first-sync-repair failed for ${group.label}: HTTP ${result.status} ${truncate(result.text)}`);
+  return result.body;
+}
+
+async function seedNotifyScenario(group, scenario) {
+  const result = await control(group, "/__qa/seed-notify", { scenario });
+  expect(result.status === 200, `seed-notify(${scenario}) failed for ${group.label}: HTTP ${result.status} ${truncate(result.text)}`);
+  return result.body;
+}
+
+async function seedBackfill(group, count) {
+  const result = await control(group, "/__qa/seed-backfill", { count });
+  expect(result.status === 200, `seed-backfill(${count}) failed for ${group.label}: HTTP ${result.status} ${truncate(result.text)}`);
+  return result.body;
+}
+
+async function consumeMessage(group, params, guid, timeoutMs = ROUND_TIMEOUT_MS) {
+  const pathname = "/__qa/queue-consume";
+  const url = new URL(`http://${WORKER_NAME}${pathname}`);
+  url.searchParams.set("token", RUN_TOKEN);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
+  }
+  const response = await withTimeout(
+    group.worker.fetch(url.toString(), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ guid })
+    }),
+    timeoutMs,
+    `${group.label}${pathname}`
+  );
+  const text = await response.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = null;
+  }
+  return { status: response.status, body: parsed, text };
 }
 
 function normalizeSql(value) {
@@ -908,18 +1441,28 @@ async function runRound(group, options) {
     clearGateBefore = false,
     probe = false,
     randomValue,
-    duplicateReceipt = false
+    duplicateReceipt = false,
+    queueObservation = false,
+    queueBinding = false,
+    providerFail = false,
+    skipLeasePostCheck = false
   } = options;
   expect(typeof roundId === "string" && roundId.length > 0, "roundId is required");
-  expect(off || typeof cut === "string", `round ${roundId} needs cut or off=1`);
+  expect(off || queueObservation || typeof cut === "string", `round ${roundId} needs cut, off=1, or queue observation`);
 
   setFixtureRound(roundId, fixtureMode);
   const waiter = registerReceiptWaiter(roundId);
   const beginParams = { round: roundId };
   if (off) beginParams.off = "1";
+  else if (queueObservation) beginParams.observe = "1";
   else beginParams.cut = cut;
-  if (probe || off) beginParams.probe = "1";
+  if (queueBinding) {
+    if (!queueObservation) throw new Error(`round ${roundId} queueBinding requires queueObservation`);
+    beginParams.queue = "1";
+  }
+  if (probe || off || queueObservation) beginParams.probe = "1";
   if (randomValue !== undefined) beginParams.random = String(randomValue);
+  if (providerFail) beginParams.providerFail = "1";
   if (fail) beginParams.fail = fail;
   if (log !== undefined) beginParams.log = log ? "1" : "0";
 
@@ -939,6 +1482,12 @@ async function runRound(group, options) {
     expect(begin.body.cut === null, `begin off=1 response must have cut:null (${truncate(begin.text)})`);
     expect(begin.body.version === null, `begin off=1 response must have version:null (${truncate(begin.text)})`);
     expect(begin.body.probe === true, `begin off=1 response must probe (${truncate(begin.text)})`);
+  } else if (queueObservation) {
+    expect(begin.body && begin.body.queueObservation === true, `begin queue observation must set queueObservation:true (${truncate(begin.text)})`);
+    expect(begin.body.cut === null, `begin queue observation must have cut:null (${truncate(begin.text)})`);
+    expect(begin.body.version === null, `begin queue observation must have version:null (${truncate(begin.text)})`);
+    expect(begin.body.probe === true, `begin queue observation must probe (${truncate(begin.text)})`);
+    expect(begin.body.queueRound === queueBinding, `begin queueRound ${begin.body.queueRound} != ${queueBinding}`);
   } else {
     expect(begin.body && begin.body.cut === cut, `begin response cut ${begin.body && begin.body.cut} != ${cut}`);
     expect(begin.body.probe === probe, `begin response probe ${begin.body && begin.body.probe} != ${probe}`);
@@ -977,10 +1526,13 @@ async function runRound(group, options) {
     roundId,
     cron,
     off,
+    queueObservation,
+    queueBinding,
     cut: cut ?? null,
-    probe: probe || off,
+    probe: probe || off || queueObservation,
     randomValue: randomValue ?? null,
     duplicateStatus,
+    providerFail,
     fail: fail ?? null,
     log: log ?? null,
     fixtureMode,
@@ -994,7 +1546,7 @@ async function runRound(group, options) {
     dispatchError: dispatchOutcome.ok ? null : messageOf(dispatchOutcome.error),
     rssRequests: rssRequestsFor(roundId)
   };
-  if (round.receipt && (round.off || !round.probe)) {
+  if (round.receipt && (round.off || !round.probe) && !skipLeasePostCheck) {
     const hasLease = leaseEntries(round.receipt.d1Ops).length > 0;
     if (hasLease) {
       const afterLease = await snapshot(group);
@@ -1126,6 +1678,9 @@ function assertDispatchAndReceipt(round, expected) {
     expect(attrs["nd.abcd_experiment"] === expectedTag, `${round.roundId} missing ${expectedTag} tag`);
     expect(attrs["nd.abcd_cut"] === expected.cut, `${round.roundId} nd.abcd_cut ${attrs["nd.abcd_cut"]} != ${expected.cut}`);
     expect(attrs["nd.abcd_path"] === expectedPath, `${round.roundId} nd.abcd_path ${attrs["nd.abcd_path"]} != ${expectedPath}`);
+  }
+  if (expected.spanEmpty || expected.tag === "inline-v1" || expected.tag === "inline-v2") {
+    assertNoStageAttrs(round);
   }
   if (round.receiptAckAt !== null && round.dispatch) {
     expect(
@@ -1307,10 +1862,9 @@ async function runQueueMaintenance(ctx) {
     await runRound(group, {
       roundId: `queue-maintenance-${RUN_STAMP}`,
       cron: MAINTENANCE_CRON,
-      cut: "A",
       fixtureMode: "ok",
       log: true,
-      probe: true
+      queueObservation: true
     })
   );
   assertDispatchAndReceipt(round, { drawCalls: 0, spanEmpty: true, role: "maintenance" });
@@ -1343,6 +1897,843 @@ async function runActiveV2Cuts(ctx) {
     rounds.push({ cut, roundId: round.roundId, path: attrMap(round.receipt)["nd.abcd_path"] });
   }
   return { rounds };
+}
+
+function assertV3Boundaries(cut, round) {
+  if (cut === "A" || cut === "B_state_prelease" || cut === "B_lease_acquire" || cut === "B") {
+    expect(round.rssRequests.length === 0, `${round.roundId} ${cut} must not fetch RSS`);
+  } else {
+    expect(round.rssRequests.length === 1, `${round.roundId} ${cut} expected 1 RSS request, got ${round.rssRequests.length}`);
+  }
+  if (cut === "A") {
+    expect(round.receipt.d1Ops.length === 1, `${round.roundId} A expected only the gate claim, got ${round.receipt.d1Ops.length} ops`);
+    expect(round.receipt.d1Ops[0].op === "run", `${round.roundId} A expected a run op`);
+    expect(normalizeSql(round.receipt.d1Ops[0].sql).startsWith("INSERT INTO SYNC_STATE"), `${round.roundId} A gate claim SQL mismatch`);
+    return;
+  }
+  if (cut === "B_state_prelease") {
+    expect(hasSql(round, "AS ORPHANS_VALUE"), `${round.roundId} B_state_prelease missing state read`);
+    expect(hasSql(round, "FROM APP_SETTINGS WHERE KEY IN"), `${round.roundId} B_state_prelease missing settings read`);
+    expect(hasSql(round, "SELECT 1"), `${round.roundId} B_state_prelease missing size probe`);
+    expect(!hasSql(round, "WHERE SYNC_STATE.VALUE = ''"), `${round.roundId} B_state_prelease acquired a lease`);
+    expect(!hasSql(round, "AS FIRST_SYNC_DONE"), `${round.roundId} B_state_prelease read the post-lease snapshot`);
+    return;
+  }
+  if (cut === "B_lease_acquire") {
+    expect(hasSql(round, "WHERE SYNC_STATE.VALUE = ''"), `${round.roundId} B_lease_acquire missing lease acquire`);
+    expect(hasSql(round, "DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?"), `${round.roundId} B_lease_acquire missing lease release`);
+    expect(!hasSql(round, "AS FIRST_SYNC_DONE"), `${round.roundId} B_lease_acquire read the post-lease snapshot`);
+    return;
+  }
+  if (cut === "B") {
+    expect(hasSql(round, "AS FIRST_SYNC_DONE"), `${round.roundId} B missing post-lease snapshot`);
+    expect(!hasSql(round, "INSERT OR IGNORE INTO POSTS"), `${round.roundId} B wrote posts`);
+    return;
+  }
+  if (cut === "D") {
+    assertStructuralAnchor("D", round);
+    return;
+  }
+  assertNoBusinessWrites(round);
+  if (cut === "C2_feed_dedupe") {
+    expect(!hasSql(round, "SELECT GUID FROM POSTS WHERE GUID IN"), `${round.roundId} C2_feed_dedupe queried existing GUIDs`);
+  }
+  if (cut === "C2_existing_query" || cut === "C2" || cut === "C") {
+    expect(hasSql(round, "SELECT GUID FROM POSTS WHERE GUID IN"), `${round.roundId} ${cut} missing existing-GUID query`);
+  }
+}
+
+async function runV3GateMatrix(ctx) {
+  const group = await getGroup("v3-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  await seedDefault(group);
+  const rounds = [];
+  for (const cut of V3_INLINE_CUTS) {
+    const round = recordRound(
+      ctx,
+      await runRound(group, {
+        roundId: `v3-${cut}-${RUN_STAMP}`,
+        cut,
+        fixtureMode: "ok",
+        log: true,
+        clearGateBefore: true,
+        randomValue: 0
+      })
+    );
+    assertDispatchAndReceipt(round, { drawCalls: 1, cut, path: cut, role: "sync", tag: "inline-v3" });
+    await assertStageAttrs(group, round, V3_CUT_STAGES[cut]);
+    assertV3Boundaries(cut, round);
+    if (cut === "D") {
+      expect(round.receipt.snapshot.posts >= 1, `${round.roundId} D did not insert a post`);
+      expect(round.receipt.snapshot.searchIndex && round.receipt.snapshot.searchIndex.complete === 1, `${round.roundId} D complete != 1`);
+    }
+    rounds.push({ cut, roundId: round.roundId, path: attrMap(round.receipt)["nd.abcd_path"] });
+  }
+  return { rounds };
+}
+
+async function runV3ReleaseFailed(ctx) {
+  const group = await getGroup("v3-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  await seedDefault(group, { resetCursor: true });
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-release-failed-${RUN_STAMP}`,
+      cut: "D",
+      fail: "release-once",
+      fixtureMode: "ok",
+      log: true,
+      clearGateBefore: true,
+      randomValue: 0,
+      skipLeasePostCheck: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  await assertStageAttrs(group, round, V3_D_RELEASE_FAILED_STAGES);
+  expect(
+    round.receipt.d1Faults && round.receipt.d1Faults.matched >= 1 && round.receipt.d1Faults.injected === 1,
+    `${round.roundId} release fault ${JSON.stringify(round.receipt.d1Faults)}`
+  );
+  expect(hasSql(round, "INSERT OR IGNORE INTO POSTS"), `${round.roundId} release-failed D business write missing`);
+  const stillLeased = await snapshot(group);
+  expect(stillLeased.lease !== null, `${round.roundId} failed release did not leave the lease present`);
+  await clearGate(group);
+  const cleared = await snapshot(group);
+  expect(cleared.lease === null, `${round.roundId} QA cleanup did not clear the lease`);
+  return { leasePresentBeforeCleanup: stillLeased.lease !== null };
+}
+
+async function runV3DelayedRelease(ctx) {
+  const group = await getGroup("v3-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  await seedDefault(group);
+  // Force the post-sync background backfill path so the lease must be released
+  // only after the waitUntil chain settles.
+  await resetSearch(group, 0, 0);
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-delayed-release-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      clearGateBefore: true,
+      randomValue: 0
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  await assertStageAttrs(group, round, V3_DELAYED_RELEASE_STAGES);
+  const attrs = attrMap(round.receipt);
+  expect(attrs["nd.abcd_stage_last"] === "release_delayed", `${round.roundId} last ${attrs["nd.abcd_stage_last"]} != release_delayed`);
+  expect(round.receipt.drained === true, `${round.roundId} background chain did not drain`);
+  const snap = await snapshot(group);
+  expect(snap.lease === null, `${round.roundId} lease still present after delayed release`);
+  return { last: attrs["nd.abcd_stage_last"], drained: round.receipt.drained, searchComplete: snap.searchComplete };
+}
+
+async function runV3Loser(ctx) {
+  const group = await getGroup("v3-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    await seedDefault(group);
+    const primer = recordRound(
+      ctx,
+      await runRound(group, {
+        roundId: `v3-loser-primer-${RUN_STAMP}-${attempt}`,
+        cut: "A",
+        fixtureMode: "ok",
+        log: true
+      })
+    );
+    assertDispatchAndReceipt(primer, { drawCalls: 1, cut: "A", path: "A", role: "sync", tag: "inline-v3" });
+    await assertStageAttrs(group, primer, V3_CUT_STAGES.A);
+    const primerSnapshot = await snapshot(group);
+    const primerMinute = primerSnapshot.inlineTickMinute;
+    expect(primerMinute !== null && /^\d+$/.test(primerMinute), `primer missing inline tick minute: ${truncate(JSON.stringify(primerSnapshot))}`);
+    const primerScheduled = scheduledMinute(primer);
+    expect(primerMinute === primerScheduled, `primer gate minute ${primerMinute} != scheduled minute ${primerScheduled}`);
+
+    const loser = recordRound(
+      ctx,
+      await runRound(group, {
+        roundId: `v3-loser-${RUN_STAMP}-${attempt}`,
+        cut: "A",
+        fixtureMode: "ok",
+        log: true,
+        probe: true
+      })
+    );
+    if (loser.receipt.drawCalls === 0) {
+      assertDispatchAndReceipt(loser, { role: "sync" });
+      const attrs = attrMap(loser.receipt);
+      expect(attrs["nd.abcd_experiment"] === "inline-v3", `${loser.roundId} loser missing inline-v3 tag`);
+      expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), `${loser.roundId} loser must not carry a cut`);
+      await assertStageAttrs(group, loser, { ids: stageIds(["route", "gate_duplicate"]), last: "gate_duplicate" });
+      return { attempt, primerDrawCalls: primer.receipt.drawCalls, primerMinute };
+    }
+    const loserSnapshot = await snapshot(group);
+    const loserMinute = loserSnapshot.inlineTickMinute;
+    expect(loserMinute !== null && /^\d+$/.test(loserMinute), `loser missing/illegal inline tick minute: ${truncate(JSON.stringify(loserSnapshot))}`);
+    const loserScheduled = scheduledMinute(loser);
+    expect(loserMinute === loserScheduled, `loser gate minute ${loserMinute} != scheduled minute ${loserScheduled}`);
+    if (loserScheduled !== primerScheduled) {
+      lastError = new Error(
+        `v3 loser won after the scheduled minute changed ${primerScheduled} -> ${loserScheduled} (gate ${primerMinute} -> ${loserMinute})`
+      );
+      continue;
+    }
+    throw new Error(
+      `v3 loser won in the same scheduled minute ${primerScheduled} (gate ${primerMinute}, drawCalls=${loser.receipt.drawCalls}); not a rollover retry`
+    );
+  }
+  throw lastError ?? new Error("v3 loser did not produce a gate loss");
+}
+
+async function runV3QueueObservation(ctx) {
+  const group = await getGroup("queue-v3", { INGEST_MODE: "queue", ABCD_EXPERIMENT: "3" });
+  await seedDefault(group);
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-observation-${RUN_STAMP}`,
+      cron: MAINTENANCE_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "maintenance" });
+  const attrs = attrMap(round.receipt);
+  expect(round.receipt.queueObservation === true, `${round.roundId} receipt queueObservation != true`);
+  expect(attrs["nd.abcd_experiment"] === "queue-v3", `${round.roundId} missing queue-v3 tag`);
+  expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), `${round.roundId} queue-v3 must not carry a cut`);
+  await assertStageAttrs(group, round, {
+    ids: stageIds(["maintenance_eligibility"]),
+    last: "maintenance_eligibility"
+  });
+  expect(round.rssRequests.length === 0, "queue-v3 maintenance must not fetch RSS");
+  return { role: round.receipt.role, rssRequests: round.rssRequests.length };
+}
+
+async function runV3QueueProducer(ctx) {
+  const group = await getGroup("queue-v3", { INGEST_MODE: "queue", ABCD_EXPERIMENT: "3" });
+  const plan = [
+    ["1", [1, 1, 1, 1, 1]],
+    ["3", [3, 2]],
+    ["5", [5]]
+  ];
+  const results = [];
+  for (const [itemsPerMessage, expectedMessages] of plan) {
+    await seedDefault(group);
+    const roundId = `v3-produce-${itemsPerMessage}-${RUN_STAMP}`;
+    setFixtureRound(roundId, "multi:5");
+    const result = await control(group, "/__qa/queue-produce", { itemsPerMessage }, ROUND_TIMEOUT_MS);
+    expect(result.status === 200, `queue-produce(${itemsPerMessage}) failed: HTTP ${result.status} ${truncate(result.text)}`);
+    const body = result.body;
+    expect(body && body.ok === true, `queue-produce(${itemsPerMessage}) not ok: ${truncate(result.text)}`);
+    expect(
+      JSON.stringify(body.messages) === JSON.stringify(expectedMessages),
+      `queue-produce(${itemsPerMessage}) messages ${JSON.stringify(body.messages)} != ${JSON.stringify(expectedMessages)}`
+    );
+    const attrs = attrMap({ spanAttributes: body.spanAttributes });
+    expect(attrs["nd.abcd_experiment"] === "queue-v3", `queue-produce(${itemsPerMessage}) missing queue-v3 tag`);
+    expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), `queue-produce(${itemsPerMessage}) must not carry a cut`);
+    await assertStageAttrsFrom(group, roundId, body.spanAttributes, V3_QUEUE_PRODUCER_STAGES);
+    results.push({ case: `items-${itemsPerMessage}`, messages: body.messages });
+  }
+
+  // A later sendBatch group failure must preserve the earlier groups and
+  // surface the failure; 101 messages force the 100 + 1 group boundary.
+  const partialRound = `v3-produce-partial-${RUN_STAMP}`;
+  const partial = await control(group, "/__qa/queue-send-partial");
+  expect(partial.status === 200 && partial.body && partial.body.ok === false, `partial send control failed: ${truncate(partial.text)}`);
+  expect(partial.body.sent === 100, `partial send preserved ${partial.body.sent} messages != 100`);
+  expect(
+    typeof partial.body.error === "string" && partial.body.error.includes("QA queue send failure"),
+    `partial send error ${truncate(JSON.stringify(partial.body))}`
+  );
+  await assertStageAttrsFrom(group, partialRound, partial.body.spanAttributes, V3_QUEUE_SEND_PARTIAL_STAGES);
+  results.push({ case: "partial-send", sent: partial.body.sent });
+
+  // Empty first-sync snapshot: the producer persists the snapshot before dispatch.
+  await seedFirstSync(group);
+  const firstSyncRound = `v3-produce-first-sync-${RUN_STAMP}`;
+  setFixtureRound(firstSyncRound, "ok");
+  const firstSync = await control(group, "/__qa/queue-produce", { itemsPerMessage: "5" }, ROUND_TIMEOUT_MS);
+  expect(firstSync.status === 200 && firstSync.body && firstSync.body.ok === true, `first-sync produce failed: ${truncate(firstSync.text)}`);
+  expect(JSON.stringify(firstSync.body.messages) === JSON.stringify([1]), `first-sync produce messages ${JSON.stringify(firstSync.body.messages)} != [1]`);
+  expect(firstSync.body.result && firstSync.body.result.firstSync === true, "first-sync produce did not report firstSync");
+  await assertStageAttrsFrom(group, firstSyncRound, firstSync.body.spanAttributes, V3_QUEUE_PRODUCER_FIRST_SYNC_STAGES);
+  results.push({ case: "first-sync-write", messages: firstSync.body.messages });
+
+  // A persisted snapshot with an invalid window start forces the repair branch.
+  const repairGuid = `qa-first-repair-${RUN_STAMP}`;
+  await seedFirstSyncRepair(group, repairGuid);
+  const repairRound = `v3-produce-first-repair-${RUN_STAMP}`;
+  setFixtureRound(repairRound, `fixed:${repairGuid}`);
+  const repair = await control(group, "/__qa/queue-produce", { itemsPerMessage: "5" }, ROUND_TIMEOUT_MS);
+  expect(repair.status === 200 && repair.body && repair.body.ok === true, `first-sync-repair produce failed: ${truncate(repair.text)}`);
+  expect(JSON.stringify(repair.body.messages) === JSON.stringify([1]), `first-sync-repair produce messages ${JSON.stringify(repair.body.messages)} != [1]`);
+  expect(repair.body.result && repair.body.result.firstSync === true, "first-sync-repair produce did not report firstSync");
+  await assertStageAttrsFrom(group, repairRound, repair.body.spanAttributes, V3_QUEUE_PRODUCER_FIRST_SYNC_STAGES);
+  results.push({ case: "first-sync-repair", messages: repair.body.messages });
+
+  // A single item over the 120KiB hard cap is recorded and never transported.
+  await seedDefault(group);
+  const oversizeRound = `v3-produce-oversize-${RUN_STAMP}`;
+  setFixtureRound(oversizeRound, "oversize");
+  const oversize = await control(group, "/__qa/queue-produce", { itemsPerMessage: "5" }, ROUND_TIMEOUT_MS);
+  expect(oversize.status === 200 && oversize.body && oversize.body.ok === true, `oversize produce failed: ${truncate(oversize.text)}`);
+  expect(JSON.stringify(oversize.body.messages) === JSON.stringify([]), `oversize produce messages ${JSON.stringify(oversize.body.messages)} != []`);
+  expect(
+    oversize.body.result && oversize.body.result.timings && oversize.body.result.timings.enqueuedItems === 0,
+    `oversize produce enqueued items: ${truncate(JSON.stringify(oversize.body.result))}`
+  );
+  await assertStageAttrsFrom(group, oversizeRound, oversize.body.spanAttributes, V3_QUEUE_PRODUCER_OVERSIZE_STAGES);
+  results.push({ case: "oversize", messages: oversize.body.messages });
+
+  return { results };
+}
+
+async function runV3QueueSyncRound(ctx) {
+  const group = await getGroup("queue-v3", { INGEST_MODE: "queue", ABCD_EXPERIMENT: "3" });
+  await seedDefault(group);
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-sync-${RUN_STAMP}`,
+      cron: SYNC_CRON,
+      fixtureMode: "ok",
+      log: true,
+      randomValue: 0,
+      queueObservation: true,
+      queueBinding: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "sync" });
+  const attrs = attrMap(round.receipt);
+  expect(attrs["nd.abcd_experiment"] === "queue-v3", `${round.roundId} missing queue-v3 tag`);
+  expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), `${round.roundId} queue-v3 sync must not carry a cut`);
+  await assertStageAttrs(group, round, V3_QUEUE_SYNC_STAGES);
+  expect(round.rssRequests.length === 1, `${round.roundId} expected 1 RSS request, got ${round.rssRequests.length}`);
+  expect(JSON.stringify(round.receipt.queueSent) === JSON.stringify([1]), `${round.roundId} queueSent ${JSON.stringify(round.receipt.queueSent)} != [1]`);
+  const afterLease = await snapshot(group);
+  expect(afterLease.lease === null, `${round.roundId} queue sync lease not released: ${truncate(afterLease.lease)}`);
+  assertLeaseLifecycle(round);
+  return { queueSent: round.receipt.queueSent };
+}
+
+async function runV3QueueConsumer(ctx) {
+  const group = await getGroup("queue-v3", { INGEST_MODE: "queue", ABCD_EXPERIMENT: "3" });
+  const emptied = await control(group, "/__qa/seed", { mode: "empty" });
+  expect(emptied.status === 200, `queue-v3 consumer seed empty failed: HTTP ${emptied.status} ${truncate(emptied.text)}`);
+  await seedDefault(group);
+
+  // Normal valid message: post row, both FTS rowids, required_fields, fts_batch, ACK.
+  const guid = `qa-v3-consume-${RUN_STAMP}`;
+  const result = await consumeMessage(group, { mode: "valid" }, guid);
+  expect(result.status === 200, `queue-consume failed: HTTP ${result.status} ${truncate(result.text)}`);
+  const body = result.body;
+  expect(body && body.ok === true, `queue-consume not ok: ${truncate(result.text)}`);
+  expect(Array.isArray(body.acked) && body.acked.includes(guid), `queue-consume did not ACK ${guid}: ${truncate(JSON.stringify(body))}`);
+  expect(Array.isArray(body.retried) && body.retried.length === 0, `queue-consume unexpectedly retried: ${truncate(JSON.stringify(body.retried))}`);
+  const attrs = attrMap({ spanAttributes: body.spanAttributes });
+  expect(attrs["nd.abcd_experiment"] === "queue-v3", "queue-consume missing queue-v3 tag");
+  expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), "queue-consume must not carry a cut");
+  await assertStageAttrsFrom(group, "v3-consume-valid", body.spanAttributes, V3_QUEUE_CONSUMER_STAGES);
+  let rows = await indexStatus(group, [guid]);
+  expect(rows.length === 1, `v3-consume-valid missing post: ${JSON.stringify(rows)}`);
+  expect(rows[0].hasTri === 1 && rows[0].hasBi === 1, `v3-consume-valid FTS rowids incomplete: ${JSON.stringify(rows[0])}`);
+
+  // Replay is idempotent but still repairs both FTS rows.
+  const replay = await consumeMessage(group, { mode: "valid" }, guid);
+  expect(replay.status === 200 && replay.body && replay.body.ok === true, `queue-consume replay failed: ${truncate(replay.text)}`);
+  expect(Array.isArray(replay.body.acked) && replay.body.acked.includes(guid), "queue-consume replay did not ACK");
+  await assertStageAttrsFrom(group, "v3-consume-replay", replay.body.spanAttributes, V3_QUEUE_CONSUMER_STAGES);
+  rows = await indexStatus(group, [guid]);
+  expect(rows[0] && rows[0].hasTri === 1 && rows[0].hasBi === 1, `queue-consume replay lost FTS rows: ${JSON.stringify(rows)}`);
+
+  // FTS failure: error + complete=0 persist first, then the repair mark is ACKed.
+  const failGuid = `qa-v3-consume-fts-fail-${RUN_STAMP}`;
+  const fail = await consumeMessage(group, { mode: "valid", fail: "fts-once" }, failGuid);
+  expect(fail.status === 200 && fail.body && fail.body.ok === true, `queue-consume fts-once failed: ${truncate(fail.text)}`);
+  expect(
+    fail.body.faults && fail.body.faults.matched >= 1 && fail.body.faults.injected === 1,
+    `queue-consume fts-once faults ${JSON.stringify(fail.body.faults)}`
+  );
+  expect(Array.isArray(fail.body.acked) && fail.body.acked.includes(failGuid), "queue-consume fts-once did not ACK the repair mark");
+  expect(
+    Array.isArray(fail.body.retried) && fail.body.retried.length === 0,
+    `queue-consume fts-once unexpectedly retried: ${truncate(JSON.stringify(fail.body.retried))}`
+  );
+  await assertStageAttrsFrom(group, "v3-consume-fts-fail", fail.body.spanAttributes, V3_QUEUE_CONSUMER_FTS_FAIL_STAGES);
+  rows = await indexStatus(group, [failGuid]);
+  expect(rows.length === 1, `v3-consume-fts-fail missing post: ${JSON.stringify(rows)}`);
+  expect(rows[0].hasTri === 0 && rows[0].hasBi === 0, `v3-consume-fts-fail unexpectedly indexed: ${JSON.stringify(rows[0])}`);
+  const failedSnapshot = await snapshot(group);
+  expect(failedSnapshot.searchComplete === 0, `queue-consume fts-once complete ${failedSnapshot.searchComplete} != 0`);
+
+  // Retrying without the fault indexes both tables and ACKs.
+  const recovered = await consumeMessage(group, { mode: "valid" }, failGuid);
+  expect(recovered.status === 200 && recovered.body && recovered.body.ok === true, `queue-consume recovery failed: ${truncate(recovered.text)}`);
+  expect(Array.isArray(recovered.body.acked) && recovered.body.acked.includes(failGuid), "queue-consume recovery did not ACK");
+  await assertStageAttrsFrom(group, "v3-consume-recovered", recovered.body.spanAttributes, V3_QUEUE_CONSUMER_STAGES);
+  rows = await indexStatus(group, [failGuid]);
+  expect(rows[0] && rows[0].hasTri === 1 && rows[0].hasBi === 1, `queue-consume recovery FTS rowids incomplete: ${JSON.stringify(rows)}`);
+
+  // First FTS prepare failure: fts_sql_prepare is attempted, but bigram input
+  // and the batch are not. The post remains inserted and complete=0 repairs it.
+  const prepareGuid = `qa-v3-consume-prepare-fail-${RUN_STAMP}`;
+  const prepareFail = await consumeMessage(group, { mode: "valid", fail: "fts-prepare-once" }, prepareGuid);
+  expect(prepareFail.status === 200 && prepareFail.body && prepareFail.body.ok === true, `queue-consume prepare-fail failed: ${truncate(prepareFail.text)}`);
+  expect(
+    prepareFail.body.faults && prepareFail.body.faults.matched >= 1 && prepareFail.body.faults.injected === 1,
+    `queue-consume prepare-fail faults ${JSON.stringify(prepareFail.body.faults)}`
+  );
+  expect(Array.isArray(prepareFail.body.acked) && prepareFail.body.acked.includes(prepareGuid), "queue-consume prepare-fail did not ACK");
+  expect(
+    Array.isArray(prepareFail.body.retried) && prepareFail.body.retried.length === 0,
+    `queue-consume prepare-fail unexpectedly retried: ${truncate(JSON.stringify(prepareFail.body.retried))}`
+  );
+  await assertStageAttrsFrom(group, "v3-consume-prepare-fail", prepareFail.body.spanAttributes, V3_QUEUE_CONSUMER_FTS_PREPARE_FAIL_STAGES);
+  rows = await indexStatus(group, [prepareGuid]);
+  expect(rows.length === 1, `v3-consume-prepare-fail missing post: ${JSON.stringify(rows)}`);
+  expect(rows[0].hasTri === 0 && rows[0].hasBi === 0, `v3-consume-prepare-fail unexpectedly indexed: ${JSON.stringify(rows[0])}`);
+  const prepareSnapshot = await snapshot(group);
+  expect(prepareSnapshot.searchComplete === 0, `queue-consume prepare-fail complete ${prepareSnapshot.searchComplete} != 0`);
+
+  // A failed repair-mark write must retry, not ACK: the post is already
+  // inserted but complete=0 was not persisted, so the queue must redeliver.
+  const retryGuid = `qa-v3-consume-repair-fail-${RUN_STAMP}`;
+  const repairFail = await consumeMessage(group, { mode: "valid", fail: "fts-repair-once" }, retryGuid);
+  expect(repairFail.status === 200 && repairFail.body && repairFail.body.ok === true, `queue-consume repair-fail failed: ${truncate(repairFail.text)}`);
+  expect(
+    repairFail.body.faults && repairFail.body.faults.matched >= 2 && repairFail.body.faults.injected === 2,
+    `queue-consume repair-fail faults ${JSON.stringify(repairFail.body.faults)}`
+  );
+  expect(
+    Array.isArray(repairFail.body.retried) && repairFail.body.retried.includes(retryGuid),
+    `queue-consume repair-fail did not retry: ${truncate(JSON.stringify(repairFail.body))}`
+  );
+  expect(
+    !Array.isArray(repairFail.body.acked) || !repairFail.body.acked.includes(retryGuid),
+    "queue-consume repair-fail ACKed an unindexed post"
+  );
+  await assertStageAttrsFrom(group, "v3-consume-repair-fail", repairFail.body.spanAttributes, V3_QUEUE_CONSUMER_FTS_FAIL_STAGES);
+  rows = await indexStatus(group, [retryGuid]);
+  expect(rows.length === 1, `v3-consume-repair-fail missing post: ${JSON.stringify(rows)}`);
+  expect(rows[0].hasTri === 0 && rows[0].hasBi === 0, `v3-consume-repair-fail unexpectedly indexed: ${JSON.stringify(rows[0])}`);
+
+  const retryRecovered = await consumeMessage(group, { mode: "valid" }, retryGuid);
+  expect(retryRecovered.status === 200 && retryRecovered.body && retryRecovered.body.ok === true, `queue-consume repair-retry failed: ${truncate(retryRecovered.text)}`);
+  expect(Array.isArray(retryRecovered.body.acked) && retryRecovered.body.acked.includes(retryGuid), "queue-consume repair-retry did not ACK");
+  await assertStageAttrsFrom(group, "v3-consume-repair-recovered", retryRecovered.body.spanAttributes, V3_QUEUE_CONSUMER_STAGES);
+  rows = await indexStatus(group, [retryGuid]);
+  expect(rows[0] && rows[0].hasTri === 1 && rows[0].hasBi === 1, `queue-consume repair-retry FTS rowids incomplete: ${JSON.stringify(rows)}`);
+
+  // Missing title/link: required_fields runs, the item is skipped, and no FTS
+  // attempt happens, so fts_batch stays absent.
+  const missingGuid = `qa-v3-consume-missing-${RUN_STAMP}`;
+  const missing = await consumeMessage(group, { mode: "missing-field" }, missingGuid);
+  expect(missing.status === 200 && missing.body && missing.body.ok === true, `queue-consume missing-field failed: ${truncate(missing.text)}`);
+  expect(Array.isArray(missing.body.acked) && missing.body.acked.includes(missingGuid), "queue-consume missing-field did not ACK");
+  await assertStageAttrsFrom(group, "v3-consume-missing", missing.body.spanAttributes, V3_QUEUE_CONSUMER_MISSING_STAGES);
+  rows = await indexStatus(group, [missingGuid]);
+  expect(rows.length === 0, `queue-consume missing-field inserted a post: ${JSON.stringify(rows)}`);
+
+  // Empty items fail the envelope validator before any field parsing.
+  const invalidGuid = `qa-v3-consume-invalid-${RUN_STAMP}`;
+  const invalid = await consumeMessage(group, { mode: "invalid-empty" }, invalidGuid);
+  expect(invalid.status === 200 && invalid.body && invalid.body.ok === true, `queue-consume invalid-empty failed: ${truncate(invalid.text)}`);
+  expect(Array.isArray(invalid.body.acked) && invalid.body.acked.includes(invalidGuid), "queue-consume invalid-empty did not ACK");
+  await assertStageAttrsFrom(group, "v3-consume-invalid", invalid.body.spanAttributes, V3_QUEUE_CONSUMER_INVALID_STAGES);
+
+  return { guid, failGuid, missingGuid, invalidGuid };
+}
+
+async function runV3QueueNotify(ctx) {
+  const group = await getGroup("queue-v3", { INGEST_MODE: "queue", ABCD_EXPERIMENT: "3" });
+  const results = {};
+
+  // Subscribed post: both channels enabled but unconfigured, so each send is
+  // skipped without an external request and the cursor advances past the post.
+  let seeded = await seedNotifyScenario(group, "basic");
+  let round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-notify-basic-${RUN_STAMP}`,
+      cron: NOTIFY_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "notify" });
+  let attrs = attrMap(round.receipt);
+  expect(attrs["nd.abcd_experiment"] === "queue-v3", `${round.roundId} missing queue-v3 tag`);
+  expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), `${round.roundId} queue-v3 notify must not carry a cut`);
+  await assertStageAttrs(group, round, V3_QUEUE_NOTIFY_SUBSCRIBED_STAGES);
+  expect(round.rssRequests.length === 0, "queue-v3 notify must not fetch RSS");
+  let snap = await snapshot(group);
+  expect(snap.pushLogs === 2, `${round.roundId} pushLogs ${snap.pushLogs} != 2`);
+  expect(
+    snap.notificationCursor.postId === String(seeded.postIds[0] + 1),
+    `${round.roundId} cursor postId ${snap.notificationCursor.postId} != ${seeded.postIds[0] + 1}`
+  );
+  results.basic = { pushLogs: snap.pushLogs, cursor: snap.notificationCursor };
+
+  // 20-attempt boundary: 11 subscriptions x 2 enabled channels defers the 21st
+  // attempt, so the cursor stops inside the same post.
+  seeded = await seedNotifyScenario(group, "attempts");
+  round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-notify-attempts-${RUN_STAMP}`,
+      cron: NOTIFY_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "notify" });
+  await assertStageAttrs(group, round, V3_QUEUE_NOTIFY_SUBSCRIBED_STAGES);
+  snap = await snapshot(group);
+  expect(snap.pushLogs === 20, `${round.roundId} pushLogs ${snap.pushLogs} != 20`);
+  expect(snap.notificationCursor.postId === String(seeded.postIds[0]), `${round.roundId} attempt cursor advanced past the post`);
+  expect(
+    snap.notificationCursor.subscriptionId === String(seeded.subIds[10]),
+    `${round.roundId} attempt cursor sub ${snap.notificationCursor.subscriptionId} != ${seeded.subIds[10]}`
+  );
+  results.attempts = { pushLogs: snap.pushLogs, cursor: snap.notificationCursor };
+
+  // 500-match boundary: 20 posts x 26 disabled-channel subscriptions defers the
+  // 501st match unit, so the cursor stops inside the last post with no sends.
+  seeded = await seedNotifyScenario(group, "matches");
+  round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-notify-matches-${RUN_STAMP}`,
+      cron: NOTIFY_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "notify" });
+  await assertStageAttrs(group, round, V3_QUEUE_NOTIFY_MATCH_STAGES);
+  snap = await snapshot(group);
+  expect(snap.pushLogs === 0, `${round.roundId} match boundary wrote push logs: ${snap.pushLogs}`);
+  expect(
+    snap.notificationCursor.postId === String(seeded.postIds[19]),
+    `${round.roundId} match cursor post ${snap.notificationCursor.postId} != ${seeded.postIds[19]}`
+  );
+  expect(
+    snap.notificationCursor.subscriptionId === String(seeded.subIds[6]),
+    `${round.roundId} match cursor sub ${snap.notificationCursor.subscriptionId} != ${seeded.subIds[6]}`
+  );
+  results.matches = { pushLogs: snap.pushLogs, cursor: snap.notificationCursor };
+
+  // Configured Brevo endpoint returns 503 locally. The external failure is
+  // recorded even though no real provider is contacted.
+  seeded = await seedNotifyScenario(group, "provider");
+  round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-notify-provider-fail-${RUN_STAMP}`,
+      cron: NOTIFY_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true,
+      providerFail: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "notify" });
+  await assertStageAttrs(group, round, V3_QUEUE_NOTIFY_PROVIDER_FAIL_STAGES);
+  snap = await snapshot(group);
+  expect(snap.pushLogs === 1, `${round.roundId} pushLogs ${snap.pushLogs} != 1`);
+  expect(snap.notificationCursor.postId === String(seeded.postIds[0]), `${round.roundId} provider-fail cursor post advanced`);
+  expect(
+    snap.notificationCursor.subscriptionId === String(seeded.subIds[0]),
+    `${round.roundId} provider-fail cursor sub ${snap.notificationCursor.subscriptionId} != ${seeded.subIds[0]}`
+  );
+  expect(snap.notificationCursor.channel === "email", `${round.roundId} provider-fail cursor channel ${snap.notificationCursor.channel} != email`);
+  results.providerFailure = { pushLogs: snap.pushLogs, cursor: snap.notificationCursor };
+
+  // The provider failure plus a failed push-log write must still keep the
+  // external_failure bit and must not advance the cursor.
+  seeded = await seedNotifyScenario(group, "provider");
+  round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-notify-pushlog-fail-${RUN_STAMP}`,
+      cron: NOTIFY_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true,
+      providerFail: true,
+      fail: "pushlog-once"
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "notify" });
+  await assertStageAttrs(group, round, V3_QUEUE_NOTIFY_PUSHLOG_FAIL_STAGES);
+  snap = await snapshot(group);
+  expect(snap.pushLogs === 0, `${round.roundId} pushLogs ${snap.pushLogs} != 0`);
+  expect(snap.notificationCursor.postId === String(seeded.postIds[0]), `${round.roundId} pushlog-fail cursor post advanced`);
+  expect(
+    snap.notificationCursor.subscriptionId === "0",
+    `${round.roundId} pushlog-fail cursor sub ${snap.notificationCursor.subscriptionId} != 0`
+  );
+  expect(snap.notificationCursor.channel === "", `${round.roundId} pushlog-fail cursor channel ${snap.notificationCursor.channel} != empty`);
+  results.pushlogFailure = { pushLogs: snap.pushLogs, cursor: snap.notificationCursor };
+
+  return results;
+}
+
+async function runV3QueueMaintenanceBackfill(ctx) {
+  const group = await getGroup("queue-v3", { INGEST_MODE: "queue", ABCD_EXPERIMENT: "3" });
+  const emptied = await control(group, "/__qa/seed", { mode: "empty" });
+  expect(emptied.status === 200, `queue-v3 maintenance seed empty failed: HTTP ${emptied.status} ${truncate(emptied.text)}`);
+  await seedDefault(group, { resetCursor: true });
+  await resetSearch(group, 0, 0);
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-backfill-${RUN_STAMP}`,
+      cron: MAINTENANCE_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "maintenance" });
+  const attrs = attrMap(round.receipt);
+  expect(attrs["nd.abcd_experiment"] === "queue-v3", `${round.roundId} missing queue-v3 tag`);
+  expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), `${round.roundId} queue-v3 maintenance must not carry a cut`);
+  await assertStageAttrs(group, round, V3_MAINTENANCE_BACKFILL_STAGES);
+  expect(round.receipt.snapshot.searchIndex && round.receipt.snapshot.searchIndex.complete === 1, `${round.roundId} maintenance did not complete the empty backfill`);
+  return { complete: round.receipt.snapshot.searchIndex.complete };
+}
+
+async function runV3QueueMaintenanceNonempty(ctx) {
+  const group = await getGroup("queue-v3", { INGEST_MODE: "queue", ABCD_EXPERIMENT: "3" });
+  const seeded = await seedBackfill(group, 5);
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-backfill-nonempty-${RUN_STAMP}`,
+      cron: MAINTENANCE_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 0, role: "maintenance" });
+  const attrs = attrMap(round.receipt);
+  expect(attrs["nd.abcd_experiment"] === "queue-v3", `${round.roundId} missing queue-v3 tag`);
+  expect(!Object.prototype.hasOwnProperty.call(attrs, "nd.abcd_cut"), `${round.roundId} queue-v3 maintenance must not carry a cut`);
+  await assertStageAttrs(group, round, V3_MAINTENANCE_NONEMPTY_STAGES);
+  const searchIndex = round.receipt.snapshot.searchIndex;
+  expect(searchIndex && searchIndex.lastPostId === seeded.postIds[4], `${round.roundId} backfill cursor ${searchIndex && searchIndex.lastPostId} != ${seeded.postIds[4]}`);
+  expect(searchIndex && searchIndex.complete === 0, `${round.roundId} backfill complete ${searchIndex && searchIndex.complete} != 0`);
+  const rows = await indexStatus(group, seeded.guids);
+  expect(rows.length === 5, `nonempty backfill rows ${rows.length} != 5`);
+  expect(rows.every((row) => row.hasTri === 1 && row.hasBi === 1), `nonempty backfill FTS rows incomplete: ${JSON.stringify(rows)}`);
+
+  // The next round finds no posts past the cursor and completes the backfill.
+  const done = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-queue-backfill-done-${RUN_STAMP}`,
+      cron: MAINTENANCE_CRON,
+      fixtureMode: "ok",
+      log: true,
+      queueObservation: true
+    })
+  );
+  assertDispatchAndReceipt(done, { drawCalls: 0, role: "maintenance" });
+  await assertStageAttrs(group, done, V3_MAINTENANCE_BACKFILL_STAGES);
+  const doneIndex = done.receipt.snapshot.searchIndex;
+  expect(doneIndex && doneIndex.complete === 1, `${done.roundId} backfill did not complete`);
+  expect(doneIndex && doneIndex.lastPostId === seeded.postIds[4], `${done.roundId} cursor moved on an empty page`);
+  return { postIds: seeded.postIds, guids: seeded.guids };
+}
+
+async function runV3Cleanup(ctx) {
+  // Reuse the already-migrated inline-v3 group: the cleanup scenario seeds its
+  // own cleanup-due state, and a fresh group adds a flaky wrangler CLI startup.
+  const group = await getGroup("v3-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  await seedDefault(group, { cleanupDue: true, resetCursor: true });
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-cleanup-D-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      clearGateBefore: true,
+      randomValue: 0
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  await assertStageAttrs(group, round, V3_CLEANUP_STAGES);
+  assertStructuralAnchor("D", round);
+  for (const needle of [
+    "DELETE FROM RSS_FETCH_ATTEMPTS",
+    "DELETE FROM READ_STATES",
+    "DELETE FROM PUSH_LOGS",
+    "DELETE FROM ADMIN_SESSIONS",
+    "DELETE FROM SESSIONS",
+    "LAST_CLEANUP_AT"
+  ]) {
+    expect(hasSql(round, needle), `${round.roundId} cleanup missing ${needle}`);
+  }
+  return { roundId: round.roundId };
+}
+
+async function runV3Prune(ctx) {
+  const group = await getGroup("v3-prune", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  const seeded = await control(group, "/__qa/seed", { mode: "prune-candidates", count: 30 });
+  expect(seeded.status === 200, `prune seed failed: HTTP ${seeded.status} ${truncate(seeded.text)}`);
+  const result = await control(group, "/__qa/prune", {}, ROUND_TIMEOUT_MS);
+  expect(result.status === 200, `prune call failed: HTTP ${result.status} ${truncate(result.text)}`);
+  const body = result.body;
+  expect(body && body.ok === true, `prune call not ok: ${truncate(result.text)}`);
+  expect(body.postsBefore === 30, `prune postsBefore ${body.postsBefore} != 30`);
+  expect(body.postsAfter === 0, `prune postsAfter ${body.postsAfter} != 0`);
+  expect(body.result && body.result.deletedThisRun === 30, `prune deletedThisRun ${body.result && body.result.deletedThisRun} != 30`);
+  expect(body.result && body.result.indexState === "2", `prune indexState ${body.result && body.result.indexState} != 2`);
+  await assertStageAttrsFrom(group, "v3-prune", body.spanAttributes, V3_PRUNE_DELETE_STAGES);
+  return { deleted: body.result.deletedThisRun, postsAfter: body.postsAfter };
+}
+
+async function runV3IndexBuild(ctx) {
+  const group = await getGroup("v3-index", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  await seedDefault(group, { resetCursor: true });
+  const result = await control(group, "/__qa/index-build", {}, ROUND_TIMEOUT_MS);
+  expect(result.status === 200, `index-build failed: HTTP ${result.status} ${truncate(result.text)}`);
+  const body = result.body;
+  expect(body && body.ok === true, `index-build not ok: ${truncate(result.text)}`);
+  expect(body.result && body.result.state === "2", `index-build state ${body.result && body.result.state} != 2`);
+  await assertStageAttrsFrom(group, "v3-index-build", body.spanAttributes, {
+    ids: stageIds(["ddl", "verify", "state_commit"]),
+    last: "state_commit"
+  });
+  return { state: body.result.state };
+}
+
+const V3_503_STAGES = {
+  ids: stageIds([...V3_LEASE_SNAPSHOT, "wait_first", "fetch_first", "body_decode", "fetch_503", "wait_retry", "fetch_retry", ...V3_TAIL]),
+  last: "release_direct"
+};
+
+const V3_PROBE_CUTS = [
+  "C2_fetch_decode",
+  "C2_split",
+  "C2_guid_extract",
+  "C2_feed_dedupe",
+  "C2_existing_query",
+  "C2",
+  "C"
+];
+
+function assertProbeTimingShape(cut, timings, allowAbsent = false) {
+  expect(timings && typeof timings === "object", `probe ${cut} missing timings`);
+  const zero = (field) => {
+    const value = timings[field];
+    // The failure result omits the v3-only optional timing fields entirely
+    // (safeSyncRss catch shape); absence is "not executed", not a zero value.
+    if (allowAbsent && value === undefined) return;
+    expect(value === 0, `probe ${cut} ${field} ${value} != 0`);
+  };
+  zero("insertNewCount");
+  zero("insertExistingCount");
+  zero("prepareInsertMs");
+  zero("insertBindRunMs");
+  zero("insertLoopMs");
+  zero("insertPostsMs");
+  zero("writeSyncStateMs");
+  zero("guidMismatchCount");
+  zero("indexFailureCount");
+  if (cut === "C2_fetch_decode") {
+    zero("parseItemCount");
+    zero("guidExtractCount");
+    zero("fullParseCount");
+    zero("parseItemsMs");
+    return;
+  }
+  expect(timings.parseItemCount === 1, `probe ${cut} parseItemCount ${timings.parseItemCount} != 1`);
+  if (cut === "C2_split") {
+    zero("guidExtractCount");
+    zero("fullParseCount");
+    zero("parseItemsMs");
+    return;
+  }
+  expect(timings.guidExtractCount === 1, `probe ${cut} guidExtractCount ${timings.guidExtractCount} != 1`);
+  if (cut === "C2_guid_extract" || cut === "C2_feed_dedupe" || cut === "C2_existing_query" || cut === "C2") {
+    zero("fullParseCount");
+    return;
+  }
+  expect(timings.fullParseCount === 1, `probe ${cut} fullParseCount ${timings.fullParseCount} != 1`);
+}
+
+async function runV3SyntheticProbe(ctx) {
+  const group = await getGroup("v3-probe", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  const emptied = await control(group, "/__qa/seed", { mode: "empty" });
+  expect(emptied.status === 200, `v3-probe seed empty failed: HTTP ${emptied.status} ${truncate(emptied.text)}`);
+  await seedDefault(group);
+  const results = [];
+  for (const cut of V3_PROBE_CUTS) {
+    const roundId = `v3-probe-${cut}-${RUN_STAMP}`;
+    const probe = await probeSync(group, { roundId, fixtureMode: "ok", maxNewPosts: 1, cut });
+    const body = probe.body;
+    expect(body && body.ok === true, `probe ${cut} not ok: ${truncate(JSON.stringify(body))}`);
+    expect(body.inserted === 0, `probe ${cut} inserted ${body.inserted}`);
+    expect(Array.isArray(body.insertedPosts) && body.insertedPosts.length === 0, `probe ${cut} insertedPosts not empty`);
+    expect(body.firstSync === false, `probe ${cut} firstSync ${body.firstSync}`);
+    expect(body.abcdCut === cut, `probe ${cut} abcdCut ${body.abcdCut}`);
+    expect(typeof body.strategy === "string" && body.strategy.length > 0, `probe ${cut} missing strategy`);
+    const keys = Object.keys(body).sort();
+    expect(
+      JSON.stringify(keys) === JSON.stringify(["abcdCut", "cpu", "firstSync", "inserted", "insertedPosts", "ok", "strategy", "timings"]),
+      `probe ${cut} synthetic shape ${JSON.stringify(keys)}`
+    );
+    assertProbeTimingShape(cut, body.timings);
+    results.push({ cut, keys });
+  }
+
+  // A failed fetch never fabricates the synthetic success: no abcdCut/strategy
+  // and every timing stays zero.
+  const failProbe = await probeSync(group, {
+    roundId: `v3-probe-fail-${RUN_STAMP}`,
+    fixtureMode: "503-always",
+    maxNewPosts: 1,
+    cut: "C"
+  });
+  const failBody = failProbe.body;
+  expect(failBody && failBody.ok === false, `probe failure not ok:false: ${truncate(JSON.stringify(failBody))}`);
+  expect(failBody.inserted === 0, `probe failure inserted ${failBody.inserted}`);
+  expect(Array.isArray(failBody.insertedPosts) && failBody.insertedPosts.length === 0, "probe failure insertedPosts not empty");
+  expect(!Object.prototype.hasOwnProperty.call(failBody, "abcdCut"), "probe failure must not carry abcdCut");
+  expect(!Object.prototype.hasOwnProperty.call(failBody, "strategy"), "probe failure must not carry a strategy");
+  assertProbeTimingShape("C2_fetch_decode", failBody.timings, true);
+  expect(failProbe.rssRequests.length === 2, `probe failure expected 2 RSS attempts, got ${failProbe.rssRequests.length}`);
+
+  // Round-level failure: no business writes, no attempt diagnostic, real lease release.
+  const failRound = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `v3-probe-503-${RUN_STAMP}`,
+      cut: "C2_fetch_decode",
+      fixtureMode: "503-always",
+      log: true,
+      clearGateBefore: true
+    })
+  );
+  assertDispatchAndReceipt(failRound, { drawCalls: 1, cut: "C2_fetch_decode", path: "failed", role: "sync", tag: "inline-v3" });
+  await assertStageAttrs(group, failRound, V3_503_STAGES);
+  assertNoBusinessWrites(failRound);
+  expect(!hasSql(failRound, "RSS_FETCH_ATTEMPTS"), `${failRound.roundId} wrote an attempt diagnostic`);
+  expect(!hasSql(failRound, "LAST_SYNC_ERROR"), `${failRound.roundId} wrote the outer failure state`);
+  expect(failRound.rssRequests.length === 2, `${failRound.roundId} expected 2 RSS attempts, got ${failRound.rssRequests.length}`);
+  return { results, failureRssRequests: failRound.rssRequests.length };
 }
 
 async function postCount(group) {
@@ -2097,17 +3488,53 @@ async function runGateStage() {
   await runGateScenarios();
 }
 
+async function runV3Scenarios() {
+  await runScenario("v3-gate-matrix", runV3GateMatrix);
+  await runScenario("v3-release-failed", runV3ReleaseFailed);
+  await runScenario("v3-delayed-release", runV3DelayedRelease);
+  await runScenario("v3-loser", runV3Loser);
+  await runScenario("v3-queue-observation", runV3QueueObservation);
+  await runScenario("v3-queue-producer", runV3QueueProducer);
+  await runScenario("v3-queue-sync", runV3QueueSyncRound);
+  await runScenario("v3-queue-consumer", runV3QueueConsumer);
+  await runScenario("v3-queue-notify", runV3QueueNotify);
+  await runScenario("v3-queue-maintenance-backfill", runV3QueueMaintenanceBackfill);
+  await runScenario("v3-queue-maintenance-nonempty", runV3QueueMaintenanceNonempty);
+  await runScenario("v3-cleanup", runV3Cleanup);
+  await runScenario("v3-prune", runV3Prune);
+  await runScenario("v3-index-build", runV3IndexBuild);
+  await runScenario("v3-synthetic-probe", runV3SyntheticProbe);
+}
+
+async function runV3Stage() {
+  await startFixture().catch((error) => {
+    throw blockedError(`fixture server failed: ${messageOf(error)}`);
+  });
+  await runV3Scenarios();
+}
+
+async function runV3PruneStage() {
+  await startFixture().catch((error) => {
+    throw blockedError(`fixture server failed: ${messageOf(error)}`);
+  });
+  await runScenario("v3-prune", runV3Prune);
+  await runScenario("v3-index-build", runV3IndexBuild);
+}
+
 async function runFullStage() {
   await startFixture().catch((error) => {
     throw blockedError(`fixture server failed: ${messageOf(error)}`);
   });
   await runGateScenarios();
+  await runV3Scenarios();
   await runMatrixScenarios();
   await runRepairScenario();
 }
 
 const STAGES = {
   gate: runGateStage,
+  v3: runV3Stage,
+  "v3-prune": runV3PruneStage,
   matrix: runMatrixStage,
   v1: runV1Stage,
   c2c: runC2CStage,

@@ -1,0 +1,10 @@
+{
+  "name": "abcd-experiment.abcdExperimentTag v3 generation tag",
+  "module": "abcd-experiment",
+  "export": "abcdExperimentTag",
+  "cases": [
+    { "name": "v3 tag", "args": ["3"], "expect": "inline-v3" },
+    { "name": "v2 tag unchanged", "args": ["2"], "expect": "inline-v2" },
+    { "name": "v1 tag unchanged", "args": ["1"], "expect": "inline-v1" }
+  ]
+}

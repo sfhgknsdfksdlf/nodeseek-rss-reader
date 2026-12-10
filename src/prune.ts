@@ -3,6 +3,7 @@
 // one query immediately before it executes, and batch() counts as one query.
 import type { DbPruneIndexState, Env } from "./types";
 import { budgetRemaining, consumeFinalQuery, consumeQuery, createQueryBudget, markDailyWriteQuotaExhausted } from "./query-budget";
+import type { AbcdStageFn } from "./abcd-stages";
 import type { QueryBudget } from "./query-budget";
 
 export const DB_PRUNE_FREE_DEFAULT_LIMIT_MB = 480;
@@ -223,6 +224,7 @@ export interface PruneGateOptions {
   limitMb?: number;
   now?: () => Date;
   budget?: QueryBudget;
+  stage?: AbcdStageFn;
 }
 
 // budgetRemaining() is already net of DB_PRUNE_FINAL_QUERY_RESERVE; stages
@@ -265,11 +267,16 @@ export async function refreshPruneLease(env: Env, token: string, now: Date = new
   }
 }
 
-export async function releasePruneLease(env: Env, token: string): Promise<void> {
+// Returns whether the DELETE executed without error. The original swallow is
+// preserved (a release failure must never abort cron work), but the boolean lets
+// callers record release_failed instead of marking a failed round as released.
+export async function releasePruneLease(env: Env, token: string): Promise<boolean> {
   try {
-    await env.DB.prepare("DELETE FROM sync_state WHERE key = ? AND value = ?").bind(DB_PRUNE_LEASE_KEY, token).run();
+    const result = await env.DB.prepare("DELETE FROM sync_state WHERE key = ? AND value = ?").bind(DB_PRUNE_LEASE_KEY, token).run();
+    return Number(result.meta?.changes ?? 0) === 1;
   } catch (error) {
     console.error("releasePruneLease failed", truncateMessage(error));
+    return false;
   }
 }
 
@@ -507,7 +514,7 @@ async function settledIndexState(env: Env, budget?: QueryBudget): Promise<DbPrun
   return (await readIndexStateOr(env, fallback, budget)).value;
 }
 
-export async function buildAndVerifyReadStatesIndex(env: Env, token: string, budget?: QueryBudget, now: Date = new Date()): Promise<IndexBuildOutcome> {
+export async function buildAndVerifyReadStatesIndex(env: Env, token: string, budget?: QueryBudget, now: Date = new Date(), stage?: AbcdStageFn): Promise<IndexBuildOutcome> {
   if (!isPruneWindow(now)) {
     const message = "index build window closed before DDL";
     console.error(message);
@@ -516,6 +523,7 @@ export async function buildAndVerifyReadStatesIndex(env: Env, token: string, bud
     return { state: reverted ? "0" : await settledIndexState(env, budget), error: message };
   }
   try {
+    stage?.("ddl");
     takeQuery(budget);
     await env.DB.prepare(READ_STATES_INDEX_DDL).run();
   } catch (error) {
@@ -525,6 +533,7 @@ export async function buildAndVerifyReadStatesIndex(env: Env, token: string, bud
     await recordPruneError(env, message, budget);
     return { state: reverted ? "0" : await settledIndexState(env, budget), error: message };
   }
+  stage?.("verify");
   const verification = await verifyReadStatesIndex(env, budget);
   if (!verification.ok) {
     const message = `read_states index verification failed: ${verification.reason}`;
@@ -533,6 +542,7 @@ export async function buildAndVerifyReadStatesIndex(env: Env, token: string, bud
     await recordPruneError(env, message, budget);
     return { state: reverted ? "0" : await settledIndexState(env, budget), error: message };
   }
+  stage?.("state_commit");
   if (!(await transitionClaimedIndexState(env, token, "2", budget))) {
     const state = await settledIndexState(env, budget);
     if (state !== "2") {
@@ -801,7 +811,7 @@ export async function degradedDeleteIds(env: Env, ids: number[], canContinue: ()
   return { confirmedDeleted, definiteNotDeleted, notAttempted, uncertainReserved, firstError };
 }
 
-async function cleanupFtsTable(env: Env, table: "posts_search_trigram" | "posts_search_bigrams", cursorKey: string, budget?: QueryBudget): Promise<"finished" | "more" | "error"> {
+async function cleanupFtsTable(env: Env, table: "posts_search_trigram" | "posts_search_bigrams", cursorKey: string, budget?: QueryBudget, stage?: AbcdStageFn): Promise<"finished" | "more" | "error"> {
   try {
     takeQuery(budget);
     const row = await env.DB.prepare("SELECT value FROM sync_state WHERE key = ?").bind(cursorKey).first<{ value: string }>();
@@ -813,7 +823,10 @@ async function cleanupFtsTable(env: Env, table: "posts_search_trigram" | "posts_
       .all<{ rowid: number }>();
     const ids = (selected.results ?? []).map((item: { rowid: number }) => Number(item.rowid)).filter((id: number) => Number.isInteger(id) && id > 0);
     if (ids.length === 0) {
-      if (cursor !== 0) await writeStateUpsert(env, cursorKey, "0", nowIso(), budget);
+      if (cursor !== 0) {
+        await writeStateUpsert(env, cursorKey, "0", nowIso(), budget);
+        stage?.("orphan_cursor");
+      }
       return "finished";
     }
     const placeholders = ids.map(() => "?").join(",");
@@ -830,6 +843,7 @@ async function cleanupFtsTable(env: Env, table: "posts_search_trigram" | "posts_
     }
     const nextCursor = ids.length < 25 ? 0 : Math.max(...ids);
     await writeStateUpsert(env, cursorKey, String(nextCursor), nowIso(), budget);
+    stage?.("orphan_cursor");
     return ids.length < 25 ? "finished" : "more";
   } catch (error) {
     const quota = toDailyWriteQuotaExhaustedError(error);
@@ -845,6 +859,7 @@ export interface CleanupFtsOrphansOptions {
   blockedFull?: boolean;
   orphansPending?: boolean;
   budget?: QueryBudget;
+  stage?: AbcdStageFn;
 }
 
 export async function cleanupFtsOrphans(env: Env, options: CleanupFtsOrphansOptions = {}): Promise<void> {
@@ -866,8 +881,11 @@ export async function cleanupFtsOrphans(env: Env, options: CleanupFtsOrphansOpti
     }
     if (blockedFull) return;
     if (!pending) return;
-    const trigram = await cleanupFtsTable(env, "posts_search_trigram", STATE_FTS_TRIGRAM_CURSOR, budget);
-    const bigram = await cleanupFtsTable(env, "posts_search_bigrams", STATE_FTS_BIGRAM_CURSOR, budget);
+    const stage = options.stage;
+    stage?.("orphan_tri");
+    const trigram = await cleanupFtsTable(env, "posts_search_trigram", STATE_FTS_TRIGRAM_CURSOR, budget, stage);
+    stage?.("orphan_bi");
+    const bigram = await cleanupFtsTable(env, "posts_search_bigrams", STATE_FTS_BIGRAM_CURSOR, budget, stage);
     // Both tables reached their end: clear the marker so cron stops scanning
     // until a full-database fallback leaves new orphans. Partial failure keeps
     // the marker and every cursor as they were.
@@ -985,6 +1003,7 @@ export async function readPruneState(env: Env, budget?: QueryBudget): Promise<Pr
 export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = {}): Promise<PruneRunResult> {
   const clock = options.now ?? (() => new Date());
   const budget = options.budget ?? createQueryBudget();
+  const stage = options.stage;
   const headroom = (needed: number): boolean => hasQueryHeadroom(budgetRemaining(budget), needed);
   let sizeBytes: number | null = null;
   let paidPlan = false;
@@ -1050,6 +1069,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
     maxCapacityBytes = maxCapacityMb * 1_000_000;
     fivePostThresholdBytes = Math.max(0, maxCapacityBytes - D1_FIVE_POST_MARGIN_MB * 1_000_000);
     const { limitBytes, targetBytes } = thresholds;
+    stage?.("index_size_check");
     sizeBytes = await readDatabaseSizeBytes(env, budget);
     if (sizeBytes === null) return createdState(true);
 
@@ -1081,6 +1101,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
       if (options.indexVerified === true) {
         indexVerified = true;
       } else {
+        stage?.("index_size_check");
         const verification = await verifyReadStatesIndex(env, budget);
         if (!verification.ok) {
           lastError = `read_states index not verified: ${verification.reason}`;
@@ -1153,6 +1174,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
     };
     const refundReservedQuota = async (count: number): Promise<boolean> => {
       if (count <= 0) return true;
+      stage?.("refund");
       try {
         if (await refundQuota(env, count, budget)) {
           state.deletedToday = Math.max(0, state.deletedToday - count);
@@ -1201,6 +1223,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
     let restartAt = cursor ? cursor.restartAt : new Date(snapshotNow.getTime() + DB_PRUNE_MIN_AGE_MS).toISOString();
     const persistCursor = async (value: string): Promise<"ok" | "stop"> => {
       try {
+        stage?.("cursor_state");
         await writeStateUpsert(env, STATE_CANDIDATE_CURSOR, value, nowIso(), budget);
         return "ok";
       } catch (error) {
@@ -1257,6 +1280,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
         break;
       }
 
+      stage?.("candidate_page");
       takeQuery(budget);
       const candidates = cursor
         ? await env.DB.prepare(CANDIDATE_SQL_AFTER).bind(cursor.publishedAt, cursor.id, cutoff, pageLimit).all<{ published_at: string; id: number; fetched_at: string }>()
@@ -1285,6 +1309,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
       if (ids.length > 0) {
         reserved = ids.length;
         try {
+          stage?.("reserve");
           if (!(await reserveQuota(env, reserved, dailyCap, budget))) {
             active = sizeBytes > targetBytes;
             exhaustedChunks = false;
@@ -1309,6 +1334,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
         }
 
         try {
+          stage?.("delete_batch");
           const outcome = await deletePostIds(env, ids, budget);
           deleted = outcome.deleted;
           if (deleted === null) {
@@ -1339,6 +1365,7 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
             break;
           }
           console.error("prune 4-statement batch failed; wall path", truncateMessage(error));
+          stage?.("full_db_fallback");
           if (!isPruneWindow(clock()) || !headroom(4)) {
             if (!(await refundOrStop(reserved))) return createdState();
             if (!lastError) lastError = "prune window or query budget closed before full-db fallback";

@@ -26,6 +26,7 @@ import {
 import { buildIngestMessages, chunkMessagesForSend, INGEST_HARD_BYTES, type IngestItem, type IngestMessageV1 } from "./ingest-message";
 import { cheapGuid, fetchRssXml, persistSyncFailure, persistSyncSuccess, queryExistingGuids, splitItemChunks } from "./rss";
 import type { RssSyncTiming, SafeRssSyncResult } from "./rss";
+import type { AbcdStageFn } from "./abcd-stages";
 import type { Env } from "./types";
 
 const DEFAULT_RSS_URL = "https://rss.nodeseek.com/";
@@ -375,33 +376,52 @@ function emptyTimings(): RssSyncTiming {
   return { fetchRssMs: 0, fetchFirstStrategyMs: 0, fetchRetryStrategyMs: 0, parseItemsMs: 0, parseItemCount: 0, prepareInsertMs: 0, insertBindRunMs: 0, insertNewCount: 0, insertExistingCount: 0, insertLoopMs: 0, insertPostsMs: 0, writeSyncStateMs: 0, totalMs: 0 };
 }
 
-async function sendMessages(env: Env, messages: IngestMessageV1[]): Promise<void> {
+export async function sendMessages(env: Env, messages: IngestMessageV1[], stage?: AbcdStageFn): Promise<void> {
+  let firstBatch = true;
   for (const group of chunkMessagesForSend(messages)) {
-    await env.INGEST_QUEUE.sendBatch(group.map((body) => ({ body })));
+    const requests = group.map((body) => ({ body }));
+    if (firstBatch) {
+      // send_batch records that a sendBatch was attempted, so a later group
+      // failing still shows that the earlier messages went out.
+      stage?.("send_batch");
+      firstBatch = false;
+    }
+    await env.INGEST_QUEUE.sendBatch(requests);
   }
 }
 
-export async function enqueueRss(env: Env, options?: { maxNewPosts?: number }): Promise<SafeRssSyncResult> {
+export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; stage?: AbcdStageFn }): Promise<SafeRssSyncResult> {
   const startedAt = Date.now();
   const rssUrl = env.RSS_URL || DEFAULT_RSS_URL;
   const maxNewPosts = options?.maxNewPosts ?? null;
+  const stage = options?.stage;
   try {
     if (!env.INGEST_QUEUE) throw new Error("INGEST_QUEUE binding is missing; INGEST_MODE=queue requires a Queue producer");
+    stage?.("fetch");
     const { xml, strategy, timings: fetchTimings } = await fetchRssXml(env, rssUrl);
+    stage?.("split");
     const chunks = splitItemChunks(xml);
     const guidStartedAt = Date.now();
+    stage?.("cheap_guid");
     const guids = chunks.map((chunk) => cheapGuid(chunk));
     const guidExtractMs = Date.now() - guidStartedAt;
+    stage?.("unique_feed");
     const feedGuids = uniqueGuids(guids);
+    stage?.("first_state");
     const firstState = await loadFirstSyncState(env);
     // During bootstrap the probe also covers persisted snapshot GUIDs that have
     // already rolled out of the feed; otherwise completion could never be seen.
     const probeGuids = firstState.done ? feedGuids : uniqueGuids(feedGuids, firstState.guids);
+    stage?.("probe_existing");
     const existingGuids = Array.from(await queryExistingGuids(env, probeGuids));
     const syncRunId = crypto.randomUUID();
     const maxItems = resolveIngestItemsPerMessage(env.INGEST_ITEMS_PER_MESSAGE);
-    const build = (items: IngestItem[], firstSyncCandidate: boolean, cap: number | null) =>
-      buildIngestMessages(items, { syncRunId, feedUrl: rssUrl, firstSyncCandidate, maxNewPosts: cap, maxItems });
+    const build = (items: IngestItem[], firstSyncCandidate: boolean, cap: number | null) => {
+      // pack_utf8 belongs to the packing step itself: a branch that never calls
+      // build (an empty first feed) must not mark it.
+      stage?.("pack_utf8");
+      return buildIngestMessages(items, { syncRunId, feedUrl: rssUrl, firstSyncCandidate, maxNewPosts: cap, maxItems });
+    };
 
     let messages: IngestMessageV1[] = [];
     let oversize: IngestItem[] = [];
@@ -420,27 +440,33 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number }): 
       firstSyncStartedAt = nowIso();
       // Snapshot + window start first, dispatch second: a failed write throws
       // below, so the catch path records last_sync_error and no message is sent.
+      stage?.("snapshot_write_or_repair");
       await writeFirstSyncSnapshot(env, snapshot, firstSyncStartedAt);
     } else if (!firstState.done && snapshot.length > 0 && !isValidFirstSyncStart(firstSyncStartedAt)) {
       // The snapshot predates the window key (or the key is malformed); repair
       // it to now so a bad value is never treated as an already-expired window.
       firstSyncStartedAt = nowIso();
+      stage?.("snapshot_write_or_repair");
       await writeState(env, FIRST_SYNC_STARTED_AT_KEY, firstSyncStartedAt);
     }
     const firstSyncStart = firstSyncStartedAt ?? nowIso();
     const windowExpired = isFirstSyncWindowExpired(firstSyncStart, Date.now());
     let firstSyncReleased = false;
 
+    stage?.("bootstrap_or_normal_select");
     if (!firstState.done && snapshot.length === 0) {
       // Empty first feed: nothing to import; notifications start later.
       await completeFirstSync(env);
     } else if (!firstState.done) {
+      stage?.("cap");
       const plan = planBootstrapEnqueue({ snapshotGuids: snapshot, chunks, guids, existingGuids, maxNewPosts });
       prefilterInvalid = plan.invalidCount;
       if (plan.allPresent) {
         // Completion must land before this round's non-snapshot posts.
         await completeFirstSync(env);
+        stage?.("released_filter");
         const filtered = filterReleasedChunks(chunks, guids, new Set(firstState.releasedGuids));
+        stage?.("cap");
         const normal = planEnqueueTargets({ ...filtered, existingGuids, maxNewPosts });
         const built = build(normal.items, false, maxNewPosts);
         messages = built.messages;
@@ -459,7 +485,9 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number }): 
           await releaseFirstSync(env, firstSyncStart, releasedGuids);
           firstSyncReleased = true;
           console.warn("first_sync_timeout_released", JSON.stringify({ missing: releasedGuids.length }));
+          stage?.("released_filter");
           const filtered = filterReleasedChunks(chunks, guids, new Set(releasedGuids));
+          stage?.("cap");
           const normal = planEnqueueTargets({ ...filtered, existingGuids, maxNewPosts });
           const built = build(normal.items, false, maxNewPosts);
           messages = built.messages;
@@ -481,7 +509,9 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number }): 
         }
       }
     } else {
+      stage?.("released_filter");
       const filtered = filterReleasedChunks(chunks, guids, new Set(firstState.releasedGuids));
+      stage?.("cap");
       const plan = planEnqueueTargets({ ...filtered, existingGuids, maxNewPosts });
       prefilterInvalid = plan.invalidCount;
       const built = build(plan.items, false, maxNewPosts);
@@ -499,6 +529,7 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number }): 
       console.warn("rss_enqueue_capped", JSON.stringify({ cap: maxNewPosts, capped: cappedCount }));
     }
     if (oversize.length > 0) {
+      stage?.("oversize");
       // A single item above the hard byte limit cannot be transported without
       // truncating the body; recording it is the explicit, non-silent fallback.
       const detail = `rss_ingest_oversize: ${oversize.length} item(s) exceed ${INGEST_HARD_BYTES} bytes`;
@@ -512,11 +543,16 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number }): 
 
     let enqueuedItems = 0;
     for (const message of messages) enqueuedItems += message.items.length;
-    await sendMessages(env, messages);
+    if (messages.length > 0) {
+      stage?.("send_groups");
+      await sendMessages(env, messages, stage);
+    }
     if (snapshotMissing.length > 0 && snapshotUnreachable.length > 0) {
+      stage?.("bootstrap_diagnostic");
       await recordFirstSyncIncomplete(env, snapshotMissing.length, snapshotRequeued);
     }
 
+    stage?.("sync_status");
     const writeStateStartedAt = Date.now();
     await persistSyncSuccess(env, strategy, { markFirstSyncDone: false });
     const writeSyncStateMs = Date.now() - writeStateStartedAt;
@@ -553,6 +589,7 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number }): 
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("RSS enqueue failed", message);
+    stage?.("sync_status");
     try {
       await persistSyncFailure(env, message);
     } catch (stateError) {

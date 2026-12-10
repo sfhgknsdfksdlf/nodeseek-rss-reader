@@ -1,5 +1,18 @@
 # PROGRESS
 
+## 2026-12-09 v3 实现 + 本地全量 QA PASS（未部署）
+- 已完成：`ABCD_EXPERIMENT=3`、16-slot picker、12 个 inline cut（A/B_state_prelease/B_lease_acquire/B/C2_fetch_decode/C2_split/C2_guid_extract/C2_feed_dedupe/C2_existing_query/C2/C/D）、B/C2/C/D/Queue producer/consumer/notify/cleanup/prune/maintenance 嵌套 stage、`queue-v3` 观测；设计 `docs/2026-12-09-abcd-v3-queue.md`。
+- 验证：`npm run qa:abcd:async` **24/24 PASS**，2,033,080ms；新增 `v3-delayed-release`、repair-mark 失败重试、100+1 分组 partial send、FTS prepare 失败、provider 503 + pushlog 写失败；fixtures 521/521；typecheck/QA tsc/node --check/diff --check 全 0；11 组 removed/portClosed，cleanup success，duplicates 空，无 token/active。summary `/tmp/abcd-qa-evidence-2026-12-09T20-27-43-175Z.json`。
+- 状态：本地实现完成；Oracle 最终复审 **APPROVE**（FTS prepare 位与通知 external_failure 两处阻塞已修复）；未部署、未提交；Queue 仍应保持 `INGEST_MODE=inline`，factory 部署/Queue 放行 owner-only。
+- 下一步：owner 决定是否在 factory 测试账号部署；`p95 ≤ 8 ms` 不保证。
+
+## 2026-12-09 v3 设计文档启动（B/C2 细分 + Queue 观测，仅文档）
+- 已完成：新增 `docs/2026-12-09-abcd-v3-queue.md`，含 10 节、12 cut/16 slot、嵌套 stage 字典、Queue producer/consumer/notify/maintenance 契约、1/3/5 验收、风险与文件地图；`AGENTS.md` 追加 v3 小节。本任务未改 `src/`、未构建、未部署、未提交（工作区另有并发 src 改动，不属于本文档任务）。
+- 关键决策：`ABCD_EXPERIMENT` 原始精确 `"3"`；4 字节抽取、`bytes[3] & 15`；slots 0..10 各 1/16，11..15 为 D（5/16）；`" 3 "` off；3+queue 仅 `queue-v3` 观测；v3 无 `D_no_fts`。
+- 涉及文件：`docs/2026-12-09-abcd-v3-queue.md`（新）、`AGENTS.md`、`PROGRESS.md`。
+- 待办：owner 审阅设计；按文档 §7.2 实现并用本地 QA 验证；部署与 Queue 放行 owner-only。
+- 下一步：owner 确认设计后开始 `src/abcd-experiment.ts`、`src/index.ts`、`src/rss.ts` 的 v3 切点实现。
+
 ## 2026-12-04 main D1 自动裁剪核验（Oracle：生产效果未验证）
 - main 基线确认：`origin/main` = `e262f3a`（2026-11-21），包含裁剪提交 `f5a4331`（自动裁剪/满库自愈/FTS 孤儿）、`c562c6e`（0014 状态机）、`df466ad`（设置读取/日配额/候选游标竞态）、`e262f3a`（查询预算）；生产 `5af91445` 已执行到 prune 预算检查，代码在且已上线。
 - 日志（main service，11-27–12-05）：3 次窗口内 `query headroom insufficient for prune; skipping this run {"remaining":10}`，分别在 11-29T23:48、12-02T23:30、12-03T23:30；`DB_PRUNE_PRUNE_QUERY_RESERVE=12`，差 2 条未调用 `pruneOldPostsBySize`。

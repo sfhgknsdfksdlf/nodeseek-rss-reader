@@ -13,11 +13,25 @@
 import realWorker, { runScheduled } from "../../src/index";
 import type { ScheduledOptions } from "../../src/index";
 import { safeSyncRss } from "../../src/rss";
-import { getAbcdVersion } from "../../src/abcd-experiment";
-import type { AbcdCut } from "../../src/abcd-experiment";
+import {
+  annotateAbcdExperiment,
+  getAbcdQueueObservationTag,
+  getAbcdVersion
+} from "../../src/abcd-experiment";
+import type { AbcdCut, AbcdCutC2Side, AbcdCutV3 } from "../../src/abcd-experiment";
+import { ABCD_STAGE_IDS, abcdStageDictionaryInfo, createAbcdStageRecorder } from "../../src/abcd-stages";
+import type { AbcdStageFn } from "../../src/abcd-stages";
 import { resolveCronRole } from "../../src/cron-role";
 import { INLINE_TICK_KEY } from "../../src/inline-gate";
-import { DB_PRUNE_LEASE_KEY } from "../../src/prune";
+import { enqueueRss, sendMessages } from "../../src/ingest-producer";
+import { buildIngestMessages } from "../../src/ingest-message";
+import type { IngestMessageV1 } from "../../src/ingest-message";
+import {
+  DB_PRUNE_INDEX_STATE_KEY,
+  DB_PRUNE_LEASE_KEY,
+  buildAndVerifyReadStatesIndex,
+  pruneOldPostsBySize
+} from "../../src/prune";
 import type { Env } from "../../src/types";
 
 // QA-only vars. They are supplied by the harness-generated local config and
@@ -28,15 +42,18 @@ interface QaEnv extends Env {
   QA_D1_LOG?: string;
 }
 
-type D1FailKind = "dedupe-once" | "fts-once" | "posts-once";
+type D1FailKind = "dedupe-once" | "fts-once" | "posts-once" | "release-once" | "fts-repair-once" | "fts-prepare-once" | "pushlog-once";
 
 interface RoundParams {
   roundId: string;
-  cut: AbcdCut | undefined;
+  cut: AbcdCut | AbcdCutV3 | undefined;
   fail: D1FailKind | undefined;
   logD1: boolean;
   off: boolean;
   probe: boolean;
+  queueObservation: boolean;
+  queueRound: boolean;
+  providerFail: boolean;
   randomValue?: number;
 }
 
@@ -117,6 +134,9 @@ interface QaReceipt {
   role: string;
   scheduledTime: number;
   drawCalls: number;
+  version: string | null;
+  queueObservation: boolean;
+  queueSent: number[];
   spanAttributes: SpanAttribute[];
   d1Ops: D1OpLog[];
   d1Faults: D1Faults;
@@ -141,8 +161,25 @@ const DRAIN_WAVE_LIMIT = 50;
 
 const V1_CUT_BYTES: Partial<Record<AbcdCut, number>> = { A: 0, B: 1, C: 2, D: 3 };
 const V2_CUT_BYTES: Record<AbcdCut, number> = { A: 0, B: 1, C2: 2, C: 3, D: 4, D_no_fts: 5 };
+// v3 last-byte slot for every cut. D can use slots 11..15; 11 is the canonical
+// forced value so the harness exercises the first D slot.
+const V3_CUT_BYTES: Record<AbcdCutV3, number> = {
+  A: 0,
+  B_state_prelease: 1,
+  B_lease_acquire: 2,
+  B: 3,
+  C2_fetch_decode: 4,
+  C2_split: 5,
+  C2_guid_extract: 6,
+  C2_feed_dedupe: 7,
+  C2_existing_query: 8,
+  C2: 9,
+  C: 10,
+  D: 11
+};
 const V1_CUTS: ReadonlySet<AbcdCut> = new Set(["A", "B", "C", "D"]);
 const V2_CUTS: ReadonlySet<AbcdCut> = new Set(["A", "B", "C2", "C", "D", "D_no_fts"]);
+const V3_CUTS: ReadonlySet<AbcdCutV3> = new Set(Object.keys(V3_CUT_BYTES) as AbcdCutV3[]);
 
 let currentRound: RoundParams | null = null;
 
@@ -224,12 +261,51 @@ function parseCut(value: string | null): AbcdCut | null {
   }
 }
 
+function parseCutV3(value: string | null): AbcdCutV3 | null {
+  switch (value) {
+    case "A":
+    case "B_state_prelease":
+    case "B_lease_acquire":
+    case "B":
+    case "C2_fetch_decode":
+    case "C2_split":
+    case "C2_guid_extract":
+    case "C2_feed_dedupe":
+    case "C2_existing_query":
+    case "C2":
+    case "C":
+    case "D":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function parsePrefixCut(value: string | null): AbcdCutC2Side | null {
+  switch (value) {
+    case "C2_fetch_decode":
+    case "C2_split":
+    case "C2_guid_extract":
+    case "C2_feed_dedupe":
+    case "C2_existing_query":
+    case "C2":
+    case "C":
+      return value;
+    default:
+      return null;
+  }
+}
+
 function parseFail(value: string | null): D1FailKind | null | undefined {
   if (value === null || value === "") return undefined;
   switch (value) {
     case "dedupe-once":
     case "fts-once":
     case "posts-once":
+    case "release-once":
+    case "fts-repair-once":
+    case "fts-prepare-once":
+    case "pushlog-once":
       return value;
     default:
       return null;
@@ -282,23 +358,61 @@ class QaTracing implements Tracing {
   }
 }
 
+class QaQueue implements Queue<IngestMessageV1> {
+  readonly sent: IngestMessageV1[] = [];
+  private readonly failAfter: number | undefined;
+
+  constructor(failAfter?: number) {
+    this.failAfter = failAfter;
+  }
+
+  async metrics(): Promise<QueueMetrics> {
+    return { backlogCount: this.sent.length, backlogBytes: 0 };
+  }
+
+  async send(message: IngestMessageV1, _options?: QueueSendOptions): Promise<QueueSendResponse> {
+    this.sent.push(message);
+    return { metadata: { metrics: { backlogCount: this.sent.length, backlogBytes: 0 } } };
+  }
+
+  async sendBatch(
+    messages: Iterable<MessageSendRequest<IngestMessageV1>>,
+    _options?: QueueSendBatchOptions
+  ): Promise<QueueSendBatchResponse> {
+    if (this.failAfter !== undefined && this.sent.length >= this.failAfter) {
+      throw new Error("QA queue send failure");
+    }
+    for (const request of messages) this.sent.push(request.body);
+    return { metadata: { metrics: { backlogCount: this.sent.length, backlogBytes: 0 } } };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Forced cut sampling
 // ---------------------------------------------------------------------------
 
-function createForcedDraw(cut: AbcdCut, version: "1" | "2", counter: DrawCounter): (length: number) => Uint8Array {
+function createForcedDraw(
+  cut: AbcdCut | AbcdCutV3,
+  version: "1" | "2" | "3",
+  counter: DrawCounter
+): (length: number) => Uint8Array {
   return (length: number): Uint8Array => {
     counter.calls += 1;
-    const expected = version === "1" ? 1 : 4;
-    if (length !== expected) {
-      throw new Error(`QA forced draw expected ${expected} bytes for v${version}, got ${length}`);
+    if (version === "1") {
+      if (length !== 1) throw new Error(`QA forced draw expected 1 byte for v1, got ${length}`);
+      const byte = (V1_CUT_BYTES as Record<string, number | undefined>)[cut];
+      if (byte === undefined) throw new Error(`QA forced cut ${cut} is not valid for v1`);
+      return new Uint8Array([byte]);
     }
-    const byte = version === "1" ? V1_CUT_BYTES[cut] : V2_CUT_BYTES[cut];
-    if (byte === undefined) {
-      throw new Error(`QA forced cut ${cut} is not valid for v${version}`);
+    if (length !== 4) throw new Error(`QA forced draw expected 4 bytes for v${version}, got ${length}`);
+    if (version === "2") {
+      const byte = (V2_CUT_BYTES as Record<string, number | undefined>)[cut];
+      if (byte === undefined) throw new Error(`QA forced cut ${cut} is not valid for v2`);
+      return new Uint8Array([byte, 0, 0, 0]);
     }
-    if (version === "1") return new Uint8Array([byte]);
-    return new Uint8Array([byte, 0, 0, 0]);
+    const slot = (V3_CUT_BYTES as Record<string, number | undefined>)[cut];
+    if (slot === undefined) throw new Error(`QA forced cut ${cut} is not valid for v3`);
+    return new Uint8Array([0, 0, 0, slot]);
   };
 }
 
@@ -344,6 +458,7 @@ function displaySql(sql: string): string {
 const DEDUPE_PREFIX = normalizeSql("SELECT guid FROM posts WHERE guid IN (");
 const FTS_INSERT_MARKER = normalizeSql("INSERT INTO posts_search_trigram");
 const POSTS_INSERT_MARKER = normalizeSql("INSERT OR IGNORE INTO posts");
+const LEASE_RELEASE_PREFIX = normalizeSql("DELETE FROM sync_state WHERE key = ? AND value = ?");
 
 function containsPostsInsert(normalizedSql: string): boolean {
   const index = normalizedSql.indexOf(POSTS_INSERT_MARKER);
@@ -360,7 +475,7 @@ class QaD1Recorder {
   private readonly leaseAliases = new Map<string, string>();
   private nextOpId = 1;
   private nextLeaseAlias = 1;
-  private injected = false;
+  private readonly injectedKinds = new Set<string>();
 
   constructor(fail: D1FailKind | undefined) {
     this.fail = fail;
@@ -484,20 +599,54 @@ class QaD1Recorder {
     return this.inject("dedupe-once");
   }
 
-  batchFault(metas: readonly StatementMeta[]): Error | null {
-    if (this.fail !== "fts-once" && this.fail !== "posts-once") return null;
-    const present =
-      this.fail === "fts-once"
-        ? metas.some((meta) => meta.normalizedSql.includes(FTS_INSERT_MARKER))
-        : metas.some((meta) => containsPostsInsert(meta.normalizedSql));
-    if (!present) return null;
+  prepareFault(normalizedSql: string): Error | null {
+    if (this.fail !== "fts-prepare-once") return null;
+    if (!normalizedSql.startsWith("DELETE FROM POSTS_SEARCH_TRIGRAM WHERE ROWID = ?")) return null;
     this.faults.matched += 1;
-    return this.inject(this.fail);
+    return this.inject("fts-prepare-once");
   }
 
-  private inject(kind: D1FailKind): Error | null {
-    if (this.injected) return null;
-    this.injected = true;
+  batchFault(metas: readonly StatementMeta[]): Error | null {
+    if (this.fail !== "fts-once" && this.fail !== "posts-once" && this.fail !== "fts-repair-once") return null;
+    const present =
+      this.fail === "posts-once"
+        ? metas.some((meta) => containsPostsInsert(meta.normalizedSql))
+        : metas.some((meta) => meta.normalizedSql.includes(FTS_INSERT_MARKER));
+    if (!present) return null;
+    this.faults.matched += 1;
+    return this.inject(this.fail === "fts-repair-once" ? "fts-repair-once:batch" : this.fail);
+  }
+
+  // Fails the prune-lease conditional release exactly once. This is a QA-only
+  // failure injection: production semantics are unchanged, it only lets the
+  // harness prove that a failed release is reported as `release_failed`.
+  runFault(normalizedSql: string, values: readonly unknown[]): Error | null {
+    if (this.fail === "release-once") {
+      if (!normalizedSql.startsWith(LEASE_RELEASE_PREFIX)) return null;
+      if (!values.some((value) => value === DB_PRUNE_LEASE_KEY)) return null;
+      this.faults.matched += 1;
+      return this.inject("release-once");
+    }
+    if (this.fail === "fts-repair-once") {
+      // Fail the complete=0 repair mark after the diagnostic write succeeded,
+      // forcing the consumer to retry instead of ACKing the unindexed post.
+      if (!normalizedSql.startsWith("UPDATE SEARCH_INDEX_STATE SET COMPLETE = 0")) return null;
+      this.faults.matched += 1;
+      return this.inject("fts-repair-once:repair");
+    }
+    if (this.fail === "pushlog-once") {
+      // A failed external send must still be visible even when its push-log
+      // write fails; the external_failure bit is set before this call.
+      if (!normalizedSql.startsWith("INSERT INTO PUSH_LOGS")) return null;
+      this.faults.matched += 1;
+      return this.inject("pushlog-once");
+    }
+    return null;
+  }
+
+  private inject(kind: string): Error | null {
+    if (this.injectedKinds.has(kind)) return null;
+    this.injectedKinds.add(kind);
     this.faults.injected += 1;
     return new Error(`QA injected D1 fault: ${kind}`);
   }
@@ -551,11 +700,16 @@ class QaStatement implements D1PreparedStatement {
   async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
     const entry = this.recorder.log("run", this.sql, this.argsCount, this.values);
     try {
+      const fault = this.recorder.runFault(normalizeSql(this.sql), this.values);
+      if (fault) {
+        entry.error = fault.message;
+        throw fault;
+      }
       const result = await this.real.run<T>();
       entry.changes = changesOf(result);
       return result;
     } catch (error) {
-      entry.error = messageOf(error);
+      if (!entry.error) entry.error = messageOf(error);
       throw error;
     }
   }
@@ -601,6 +755,8 @@ class QaDb implements D1Database {
   }
 
   prepare(query: string): D1PreparedStatement {
+    const fault = this.recorder.prepareFault(normalizeSql(query));
+    if (fault) throw fault;
     return new QaStatement(this.recorder, this.realDb.prepare(query), query, 0);
   }
 
@@ -688,14 +844,23 @@ async function readBoundedSnapshot(db: D1Database): Promise<BoundedSnapshot> {
   };
 }
 
-async function seedDefault(db: D1Database, firstSyncDone: boolean): Promise<void> {
+async function seedDefault(
+  db: D1Database,
+  firstSyncDone: boolean,
+  cleanupDue = false,
+  resetCursor = false
+): Promise<void> {
   const now = new Date().toISOString();
+  const cleanupStamp = cleanupDue ? new Date(Date.now() - 2 * 86400 * 1000).toISOString() : now;
   const statements: D1PreparedStatement[] = [
     firstSyncDone
       ? syncStateUpsertStatement(db, "first_sync_done", "1", now)
-      : db.prepare("DELETE FROM sync_state WHERE key = ?").bind("first_sync_done"),
+      : db
+          .prepare(
+            "DELETE FROM sync_state WHERE key IN ('first_sync_done','first_sync_guids','first_sync_started_at','first_sync_incomplete')"
+          ),
     syncStateUpsertStatement(db, "db_prune_index_state", "2", now),
-    syncStateUpsertStatement(db, "last_cleanup_at", now, now),
+    syncStateUpsertStatement(db, "last_cleanup_at", cleanupStamp, now),
     db
       .prepare(
         "INSERT INTO search_index_state (id, last_post_id, complete, updated_at) VALUES (1, 0, 1, ?) ON CONFLICT(id) DO UPDATE SET last_post_id = excluded.last_post_id, complete = excluded.complete, updated_at = excluded.updated_at"
@@ -704,7 +869,14 @@ async function seedDefault(db: D1Database, firstSyncDone: boolean): Promise<void
     db.prepare("DELETE FROM sync_state WHERE key = ?").bind(INLINE_TICK_KEY),
     db.prepare("DELETE FROM sync_state WHERE key = ?").bind(DB_PRUNE_LEASE_KEY),
     db.prepare("DELETE FROM push_logs"),
-    db.prepare("DELETE FROM subscriptions")
+    db.prepare("DELETE FROM subscriptions"),
+    ...(resetCursor
+      ? [
+          db.prepare(
+            "DELETE FROM sync_state WHERE key IN ('notification_cursor_post_id','notification_cursor_subscription_id','notification_cursor_channel','notification_lease')"
+          )
+        ]
+      : [])
   ];
   await db.batch(statements);
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_read_states_post_id ON read_states(post_id)").run();
@@ -720,6 +892,33 @@ async function seedEmpty(db: D1Database): Promise<void> {
     db.prepare("DELETE FROM subscriptions"),
     db.prepare("DELETE FROM search_index_state")
   ]);
+}
+
+async function seedPruneCandidates(db: D1Database, count: number): Promise<void> {
+  await seedDefault(db, true, false, true);
+  const old = new Date(Date.now() - 3 * 86400 * 1000).toISOString();
+  const stamp = Date.now();
+  const statements: D1PreparedStatement[] = [];
+  for (let index = 0; index < count; index += 1) {
+    statements.push(
+      db
+        .prepare(
+          "INSERT OR IGNORE INTO posts (guid, title, link, content_html, content_text, author, board_key, published_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(
+          `qa-prune-${stamp}-${index}`,
+          `QA prune ${index}`,
+          `https://example.com/prune/${stamp}/${index}`,
+          `<p>prune ${index}</p>`,
+          `prune ${index}`,
+          "qa",
+          "qa",
+          old,
+          old
+        )
+    );
+  }
+  await db.batch(statements);
 }
 
 async function beginRound(url: URL, env: QaEnv): Promise<Response> {
@@ -741,30 +940,66 @@ async function beginRound(url: URL, env: QaEnv): Promise<Response> {
     if (randomRaw !== "0" && randomRaw !== "1") return badRequest("random must be 0, 1, or absent");
     randomValue = Number(randomRaw);
   }
-  const rawVersion = env.ABCD_EXPERIMENT;
-  const version: "1" | "2" | undefined = rawVersion === "1" ? "1" : rawVersion === "2" ? "2" : undefined;
+  const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
+  const version = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
+  const queueTag = getAbcdQueueObservationTag(ingestMode, env.ABCD_EXPERIMENT);
   const cutRaw = url.searchParams.get("cut");
-  if (off) {
-    if (cutRaw !== null) return badRequest("cut is mutually exclusive with off=1");
-    if (version !== undefined) return badRequest('off=1 requires ABCD_EXPERIMENT to be off (not "1" or "2")');
-    const fail = parseFail(url.searchParams.get("fail"));
-    if (fail === null) return badRequest("fail must be dedupe-once, fts-once, posts-once, or absent");
-    const logD1 = parseLog(url.searchParams.get("log"));
-    if (logD1 === null) return badRequest("log must be 1, 0, or absent");
-    currentRound = { roundId, cut: undefined, fail, logD1, off: true, probe: true, randomValue };
-    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: true, probe: true, random: randomValue ?? null });
+  const observeRaw = url.searchParams.get("observe");
+  if (observeRaw !== null && observeRaw !== "" && observeRaw !== "0" && observeRaw !== "1") {
+    return badRequest("observe must be 1, 0, or absent");
   }
-  if (!version) return badRequest('ABCD_EXPERIMENT must be exact "1" or "2" to begin a round');
-  const cut = parseCut(cutRaw);
-  if (!cut) return badRequest("cut is required and must be one of A,B,C2,C,D,D_no_fts");
-  const allowed = version === "1" ? V1_CUTS : V2_CUTS;
-  if (!allowed.has(cut)) return badRequest(`cut ${cut} is not valid for ABCD_EXPERIMENT=${version}`);
+  const observe = observeRaw === "1";
+  const queueRaw = url.searchParams.get("queue");
+  if (queueRaw !== null && queueRaw !== "" && queueRaw !== "0" && queueRaw !== "1") {
+    return badRequest("queue must be 1, 0, or absent");
+  }
+  const queueRound = queueRaw === "1";
+  if (queueRound && ingestMode !== "queue") return badRequest("queue=1 requires INGEST_MODE=queue");
+  const providerRaw = url.searchParams.get("providerFail");
+  if (providerRaw !== null && providerRaw !== "" && providerRaw !== "0" && providerRaw !== "1") {
+    return badRequest("providerFail must be 1, 0, or absent");
+  }
+  const providerFail = providerRaw === "1";
   const fail = parseFail(url.searchParams.get("fail"));
-  if (fail === null) return badRequest("fail must be dedupe-once, fts-once, posts-once, or absent");
+  if (fail === null) return badRequest("fail must be dedupe-once, fts-once, posts-once, release-once, fts-repair-once, fts-prepare-once, pushlog-once, or absent");
   const logD1 = parseLog(url.searchParams.get("log"));
   if (logD1 === null) return badRequest("log must be 1, 0, or absent");
-  currentRound = { roundId, cut, fail, logD1, off: false, probe, randomValue };
-  return jsonResponse({ ok: true, round: roundId, cut, version, probe, random: randomValue ?? null });
+  if (off) {
+    if (cutRaw !== null) return badRequest("cut is mutually exclusive with off=1");
+    if (queueRound) return badRequest("queue=1 is mutually exclusive with off=1");
+    if (version !== undefined || queueTag !== undefined) {
+      return badRequest("off=1 requires ABCD_EXPERIMENT to be off");
+    }
+    currentRound = { roundId, cut: undefined, fail, logD1, off: true, probe: true, queueObservation: false, queueRound: false, providerFail, randomValue };
+    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: true, probe: true, queueObservation: false, queueRound: false, random: randomValue ?? null });
+  }
+  if (observe) {
+    if (ingestMode !== "queue") return badRequest("observe=1 requires INGEST_MODE=queue");
+    if (cutRaw !== null) return badRequest("cut is not allowed for queue observation");
+    currentRound = { roundId, cut: undefined, fail, logD1, off: false, probe: true, queueObservation: true, queueRound, providerFail, randomValue };
+    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: false, probe: true, queueObservation: true, queueRound, random: randomValue ?? null });
+  }
+  if (version !== undefined) {
+    if (queueRound) return badRequest("queue=1 requires INGEST_MODE=queue");
+    if (version === "3") {
+      const cut = parseCutV3(cutRaw);
+      if (!cut) return badRequest("cut is required and must be a v3 cut");
+      currentRound = { roundId, cut, fail, logD1, off: false, probe, queueObservation: false, queueRound: false, providerFail, randomValue };
+      return jsonResponse({ ok: true, round: roundId, cut, version, off: false, probe, queueObservation: false, queueRound: false, random: randomValue ?? null });
+    }
+    const cut = parseCut(cutRaw);
+    if (!cut) return badRequest("cut is required and must be one of A,B,C2,C,D,D_no_fts");
+    const allowed = version === "1" ? V1_CUTS : V2_CUTS;
+    if (!allowed.has(cut)) return badRequest(`cut ${cut} is not valid for ABCD_EXPERIMENT=${version}`);
+    currentRound = { roundId, cut, fail, logD1, off: false, probe, queueObservation: false, queueRound: false, providerFail, randomValue };
+    return jsonResponse({ ok: true, round: roundId, cut, version, off: false, probe, queueObservation: false, queueRound: false, random: randomValue ?? null });
+  }
+  if (queueTag !== undefined) {
+    if (cutRaw !== null) return badRequest("cut is not allowed for queue-v3 observation");
+    currentRound = { roundId, cut: undefined, fail, logD1, off: false, probe: true, queueObservation: true, queueRound, providerFail, randomValue };
+    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: false, probe: true, queueObservation: true, queueRound, random: randomValue ?? null });
+  }
+  return badRequest('ABCD_EXPERIMENT must be exact "1", "2", or "3" to begin a round');
 }
 
 async function clearGate(env: QaEnv): Promise<Response> {
@@ -827,13 +1062,165 @@ async function controlSnapshot(env: QaEnv): Promise<Response> {
 async function seedRoute(url: URL, env: QaEnv): Promise<Response> {
   const modeRaw = url.searchParams.get("mode");
   const mode = modeRaw === null || modeRaw === "" ? "default" : modeRaw;
-  if (mode !== "default" && mode !== "first-sync" && mode !== "empty") {
-    return badRequest("mode must be default, first-sync, or empty");
+  if (
+    mode !== "default" &&
+    mode !== "first-sync" &&
+    mode !== "first-sync-repair" &&
+    mode !== "empty" &&
+    mode !== "prune-candidates"
+  ) {
+    return badRequest("mode must be default, first-sync, first-sync-repair, empty, or prune-candidates");
+  }
+  const cleanupRaw = url.searchParams.get("cleanupDue");
+  if (cleanupRaw !== null && cleanupRaw !== "" && cleanupRaw !== "0" && cleanupRaw !== "1") {
+    return badRequest("cleanupDue must be 1, 0, or absent");
+  }
+  const resetCursorRaw = url.searchParams.get("resetCursor");
+  if (resetCursorRaw !== null && resetCursorRaw !== "" && resetCursorRaw !== "0" && resetCursorRaw !== "1") {
+    return badRequest("resetCursor must be 1, 0, or absent");
   }
   const db = requireDb(env);
-  if (mode === "empty") await seedEmpty(db);
-  else await seedDefault(db, mode === "default");
-  return jsonResponse({ ok: true, mode });
+  if (mode === "empty") {
+    await seedEmpty(db);
+  } else if (mode === "prune-candidates") {
+    const countRaw = url.searchParams.get("count");
+    const count = countRaw === null || countRaw === "" ? 30 : Number(countRaw);
+    if (!Number.isSafeInteger(count) || count < 1 || count > 200) return badRequest("count must be 1..200");
+    await seedPruneCandidates(db, count);
+  } else if (mode === "first-sync-repair") {
+    const guid = url.searchParams.get("guid");
+    if (!guid || guid.length > 200) return badRequest("guid is required (max 200 chars) for first-sync-repair");
+    await seedDefault(db, false, false, true);
+    const now = new Date().toISOString();
+    await db.batch([
+      syncStateUpsertStatement(db, "first_sync_guids", JSON.stringify([guid]), now),
+      // An obviously invalid start forces the producer's repair branch.
+      syncStateUpsertStatement(db, "first_sync_started_at", "0", now)
+    ]);
+  } else {
+    await seedDefault(db, mode === "default", cleanupRaw === "1", resetCursorRaw === "1");
+  }
+  return jsonResponse({ ok: true, mode, cleanupDue: cleanupRaw === "1", resetCursor: resetCursorRaw === "1" });
+}
+
+type NotifyScenario = "basic" | "attempts" | "matches" | "provider";
+
+function parseNotifyScenario(value: string | null): NotifyScenario | null {
+  if (value === null || value === "") return "basic";
+  switch (value) {
+    case "basic":
+    case "attempts":
+    case "matches":
+    case "provider":
+      return value;
+    default:
+      return null;
+  }
+}
+
+interface SeededNotify {
+  scenario: NotifyScenario;
+  postIds: number[];
+  subIds: number[];
+  cursorPostId: number;
+}
+
+async function insertQaPost(db: D1Database, guid: string, title: string, body: string): Promise<number> {
+  const now = new Date().toISOString();
+  const result = await db
+    .prepare(
+      "INSERT INTO posts (guid, title, link, content_html, content_text, author, board_key, published_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .bind(guid, title, `https://example.com/${encodeURIComponent(guid)}`, `<p>${body}</p>`, body, "qa", "qa", now, now)
+    .run();
+  const id = result.meta?.last_row_id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new Error("QA seed failed to insert a post");
+  return id;
+}
+
+async function seedNotifyScenario(db: D1Database, scenario: NotifyScenario): Promise<SeededNotify> {
+  await seedEmpty(db);
+  await seedDefault(db, true, false, true);
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      "INSERT OR IGNORE INTO users (id, username, password_hash, password_salt, created_at, updated_at) VALUES (1, 'qa-notify', 'x', 'x', ?, ?)"
+    )
+    .bind(now, now)
+    .run();
+  const provider = scenario === "provider";
+  const postCount = scenario === "matches" ? 20 : 1;
+  const subCount = scenario === "attempts" ? 11 : scenario === "matches" ? 26 : 1;
+  // Disabled channels let the match-unit boundary run without external sends.
+  // The provider scenario enables only Brevo with plaintext QA settings.
+  const sendEmail = scenario === "matches" ? 0 : 1;
+  const sendTelegram = provider || scenario === "matches" ? 0 : 1;
+  const stamp = Date.now();
+  if (provider) {
+    const email = "qa-provider@example.com";
+    await db.prepare("UPDATE users SET email = ? WHERE id = 1").bind(email).run();
+    await db.batch([
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value, encrypted, updated_at) VALUES (?, ?, ?, ?)").bind("brevo_api_key", "qa-brevo-key", 0, now),
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value, encrypted, updated_at) VALUES (?, ?, ?, ?)").bind("mail_from", email, 0, now),
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value, encrypted, updated_at) VALUES (?, ?, ?, ?)").bind("mail_from_name", "QA Provider", 0, now)
+    ]);
+  }
+  const postIds: number[] = [];
+  for (let index = 0; index < postCount; index += 1) {
+    postIds.push(await insertQaPost(db, `qa-notify-${stamp}-${index}`, `qa-notify post ${index}`, `qa-notify body ${index}`));
+  }
+  const subIds: number[] = [];
+  for (let index = 0; index < subCount; index += 1) {
+    const result = await db
+      .prepare(
+        "INSERT INTO subscriptions (user_id, pattern, send_email, send_telegram, created_at, updated_at) VALUES (1, 'qa-notify', ?, ?, ?, ?)"
+      )
+      .bind(sendEmail, sendTelegram, now, now)
+      .run();
+    const id = result.meta?.last_row_id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new Error("QA seed failed to insert a subscription");
+    subIds.push(id);
+  }
+  const cursorPostId = postIds[0];
+  await db.batch([
+    syncStateUpsertStatement(db, "notification_cursor_post_id", String(cursorPostId), now),
+    syncStateUpsertStatement(db, "notification_cursor_subscription_id", "0", now),
+    syncStateUpsertStatement(db, "notification_cursor_channel", "", now)
+  ]);
+  return { scenario, postIds, subIds, cursorPostId };
+}
+
+async function seedBackfillPosts(db: D1Database, count: number): Promise<{ postIds: number[]; guids: string[] }> {
+  await seedEmpty(db);
+  await seedDefault(db, true, false, true);
+  const stamp = Date.now();
+  const postIds: number[] = [];
+  const guids: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const guid = `qa-backfill-${stamp}-${index}`;
+    guids.push(guid);
+    postIds.push(await insertQaPost(db, guid, `qa backfill ${index}`, `qa backfill body ${index}`));
+  }
+  await db
+    .prepare("UPDATE search_index_state SET last_post_id = 0, complete = 0, updated_at = ? WHERE id = 1")
+    .bind(new Date().toISOString())
+    .run();
+  return { postIds, guids };
+}
+
+async function seedNotifyRoute(url: URL, env: QaEnv): Promise<Response> {
+  const scenario = parseNotifyScenario(url.searchParams.get("scenario"));
+  if (!scenario) return badRequest("scenario must be basic, attempts, matches, or provider");
+  const seeded = await seedNotifyScenario(requireDb(env), scenario);
+  return jsonResponse({ ok: true, ...seeded });
+}
+
+async function seedBackfillRoute(url: URL, env: QaEnv): Promise<Response> {
+  const raw = url.searchParams.get("count");
+  const count = raw === null || raw === "" ? 5 : Number(raw);
+  if (!Number.isSafeInteger(count) || count < 1 || count > 20) return badRequest("count must be 1..20");
+  const seeded = await seedBackfillPosts(requireDb(env), count);
+  return jsonResponse({ ok: true, count, ...seeded });
 }
 
 async function resetSearchRoute(request: Request, env: QaEnv): Promise<Response> {
@@ -875,10 +1262,11 @@ async function probeSync(url: URL, env: QaEnv): Promise<Response> {
     if (!Number.isSafeInteger(maxNewPosts)) return badRequest("maxNewPosts is out of range");
   }
   const cutRaw = url.searchParams.get("cut");
-  let abcdCut: "C" | "C2" | undefined;
+  let abcdCut: AbcdCutC2Side | undefined;
   if (cutRaw !== null && cutRaw !== "") {
-    if (cutRaw !== "C" && cutRaw !== "C2") return badRequest("cut must be C or C2");
-    abcdCut = cutRaw;
+    const parsed = parsePrefixCut(cutRaw);
+    if (!parsed) return badRequest("cut must be a C-family prefix cut");
+    abcdCut = parsed;
   }
   const result = await safeSyncRss(env, {
     maxNewPosts,
@@ -886,15 +1274,7 @@ async function probeSync(url: URL, env: QaEnv): Promise<Response> {
     firstSyncDone: true,
     ...(abcdCut === undefined ? {} : { abcdCut })
   });
-  return jsonResponse({
-    ok: result.ok,
-    inserted: result.inserted,
-    indexFailureCount: result.timings ? result.timings.indexFailureCount ?? 0 : 0,
-    timings: result.timings ?? null,
-    cpu: result.cpu ?? null,
-    abcdCut: result.abcdCut ?? null,
-    error: result.error ?? null
-  });
+  return jsonResponse(result);
 }
 
 async function indexStatus(url: URL, env: QaEnv): Promise<Response> {
@@ -931,6 +1311,276 @@ async function indexStatus(url: URL, env: QaEnv): Promise<Response> {
   });
 }
 
+function stageDictionary(): Response {
+  return jsonResponse({ ok: true, ...abcdStageDictionaryInfo(), ids: ABCD_STAGE_IDS });
+}
+
+function ingestChunk(guid: string): string {
+  const safe = guid.replace(/[<>&"]/g, "");
+  return (
+    `<item><guid isPermaLink="false">${safe}</guid><title>QA ingest ${safe}</title>` +
+    `<link>https://example.com/${encodeURIComponent(safe)}</link>` +
+    `<description>QA ingest body</description>` +
+    `<pubDate>Wed, 04 Dec 2024 00:00:00 GMT</pubDate><author>qa</author></item>`
+  );
+}
+
+async function queueSendPartial(env: QaEnv): Promise<Response> {
+  // 101 tiny messages force two sendBatch groups (100 + 1). The QA queue fails
+  // before the second group, proving the first group is preserved and the
+  // failure is surfaced without pretending the whole send succeeded.
+  const messages: IngestMessageV1[] = Array.from({ length: 101 }, (_value, index) => ({
+    v: 1,
+    runId: "qa-partial-send",
+    items: [{ guid: `qa-partial-${index}`, chunk: ingestChunk(`qa-partial-${index}`) }]
+  }));
+  const queue = new QaQueue(100);
+  const spanAttributes: SpanAttribute[] = [];
+  const tracing = new QaTracing(spanAttributes);
+  const recorder = createAbcdStageRecorder(tracing.getActiveSpan());
+  const stage: AbcdStageFn | undefined = recorder ? (id) => { recorder.mark(id); } : undefined;
+  const sendEnv: QaEnv = { ...env, INGEST_QUEUE: queue };
+  let error: string | null = null;
+  try {
+    await sendMessages(sendEnv, messages, stage);
+  } catch (caught) {
+    error = messageOf(caught);
+  }
+  recorder?.flush();
+  return jsonResponse({ ok: error === null, sent: queue.sent.length, error, spanAttributes });
+}
+
+async function queueProduce(url: URL, env: QaEnv): Promise<Response> {
+  const raw = url.searchParams.get("itemsPerMessage");
+  const itemsPerMessage = raw === null || raw === "" ? "5" : raw;
+  if (itemsPerMessage !== "1" && itemsPerMessage !== "3" && itemsPerMessage !== "5") {
+    return badRequest("itemsPerMessage must be 1, 3, or 5");
+  }
+  const maxRaw = url.searchParams.get("maxNewPosts");
+  let maxNewPosts: number | undefined;
+  if (maxRaw !== null && maxRaw !== "") {
+    if (!/^\d+$/.test(maxRaw)) return badRequest("maxNewPosts must be a non-negative integer");
+    maxNewPosts = Number(maxRaw);
+    if (!Number.isSafeInteger(maxNewPosts)) return badRequest("maxNewPosts is out of range");
+  }
+  const failAfterRaw = url.searchParams.get("failSendAfter");
+  let failSendAfter: number | undefined;
+  if (failAfterRaw !== null && failAfterRaw !== "") {
+    if (!/^\d+$/.test(failAfterRaw)) return badRequest("failSendAfter must be a non-negative integer");
+    failSendAfter = Number(failAfterRaw);
+    if (!Number.isSafeInteger(failSendAfter)) return badRequest("failSendAfter is out of range");
+  }
+  const db = requireDb(env);
+  const queue = new QaQueue(failSendAfter);
+  const spanAttributes: SpanAttribute[] = [];
+  const tracing = new QaTracing(spanAttributes);
+  const queueTag = getAbcdQueueObservationTag("queue", env.ABCD_EXPERIMENT);
+  if (queueTag !== undefined) annotateAbcdExperiment(tracing.getActiveSpan(), queueTag);
+  const recorder = createAbcdStageRecorder(tracing.getActiveSpan());
+  const stage: AbcdStageFn | undefined = recorder ? (id) => { recorder.mark(id); } : undefined;
+  const prodEnv: QaEnv = {
+    ...env,
+    DB: db,
+    INGEST_QUEUE: queue,
+    INGEST_ITEMS_PER_MESSAGE: itemsPerMessage
+  };
+  let result: Awaited<ReturnType<typeof enqueueRss>> | null = null;
+  let error: string | null = null;
+  try {
+    result = await enqueueRss(prodEnv, {
+      ...(maxNewPosts === undefined ? {} : { maxNewPosts }),
+      ...(stage === undefined ? {} : { stage })
+    });
+  } catch (caught) {
+    error = messageOf(caught);
+  }
+  recorder?.flush();
+  return jsonResponse({
+    ok: error === null,
+    spanAttributes,
+    messages: queue.sent.map((message) => message.items.length),
+    result: result === null
+      ? null
+      : {
+          ok: result.ok,
+          firstSync: result.firstSync,
+          strategy: result.strategy ?? null,
+          timings: result.timings ?? null
+        },
+    error
+  });
+}
+
+type ConsumeMode = "valid" | "missing-field" | "invalid-empty";
+
+function parseConsumeMode(value: string | null): ConsumeMode | null {
+  if (value === null || value === "") return "valid";
+  switch (value) {
+    case "valid":
+    case "missing-field":
+    case "invalid-empty":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function missingFieldChunk(guid: string): string {
+  const safe = guid.replace(/[<>&"]/g, "");
+  return (
+    `<item><guid isPermaLink="false">${safe}</guid>` +
+    `<description>QA ingest body without title or link</description>` +
+    `<pubDate>Wed, 04 Dec 2024 00:00:00 GMT</pubDate><author>qa</author></item>`
+  );
+}
+
+async function queueConsume(request: Request, env: QaEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const mode = parseConsumeMode(url.searchParams.get("mode"));
+  if (!mode) return badRequest("mode must be valid, missing-field, or invalid-empty");
+  const fail = parseFail(url.searchParams.get("fail"));
+  if (fail === null) return badRequest("fail must be dedupe-once, fts-once, posts-once, release-once, fts-repair-once, fts-prepare-once, pushlog-once, or absent");
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch (caught) {
+    return badRequest(`invalid JSON body: ${messageOf(caught)}`);
+  }
+  if (!isRecord(body)) return badRequest("body must be a JSON object");
+  const guid = body.guid;
+  if (typeof guid !== "string" || guid.length === 0 || guid.length > 200) {
+    return badRequest("guid must be a non-empty string of at most 200 chars");
+  }
+  const chunk = mode === "missing-field" ? missingFieldChunk(guid) : ingestChunk(guid);
+  const built = buildIngestMessages([{ guid, chunk }], {
+    syncRunId: `qa-consume-${Date.now()}`,
+    feedUrl: env.RSS_URL ?? "https://rss.nodeseek.com/",
+    maxItems: 1
+  });
+  const builtMessage = built.messages[0];
+  if (builtMessage === undefined) return badRequest("failed to build an ingest message");
+  // An empty items array keeps the envelope type valid while failing the
+  // consumer's structural validator, proving the validate-only path.
+  const messageBody: IngestMessageV1 = mode === "invalid-empty" ? { ...builtMessage, items: [] } : builtMessage;
+  const spanAttributes: SpanAttribute[] = [];
+  const tracing = new QaTracing(spanAttributes);
+  const acked: string[] = [];
+  const retried: string[] = [];
+  const messages: Message<IngestMessageV1>[] = [
+    {
+      id: `qa-${guid}`,
+      timestamp: new Date(),
+      body: messageBody,
+      attempts: 1,
+      ack(): void {
+        acked.push(guid);
+      },
+      retry(): void {
+        retried.push(guid);
+      }
+    }
+  ];
+  const batch: MessageBatch<IngestMessageV1> = {
+    messages,
+    queue: "qa-consume",
+    metadata: { metrics: { backlogCount: messages.length, backlogBytes: 0 } },
+    retryAll(): void {
+      for (const message of messages) retried.push(message.body.items[0]?.guid ?? "");
+    },
+    ackAll(): void {
+      for (const message of messages) acked.push(message.body.items[0]?.guid ?? "");
+    }
+  };
+  const fakeCtx: ExecutionContext = {
+    props: undefined,
+    waitUntil(_promise: Promise<unknown>): void {
+      return;
+    },
+    passThroughOnException(): void {
+      return;
+    },
+    tracing
+  };
+  const recorder = fail === undefined ? null : new QaD1Recorder(fail);
+  const consumeEnv: QaEnv = recorder ? { ...env, DB: new QaDb(requireDb(env), recorder) } : env;
+  let error: string | null = null;
+  try {
+    await realWorker.queue(batch, consumeEnv, fakeCtx);
+  } catch (caught) {
+    error = messageOf(caught);
+  }
+  return jsonResponse({
+    ok: error === null,
+    spanAttributes,
+    acked,
+    retried,
+    error,
+    faults: recorder ? recorder.faults : { matched: 0, injected: 0 }
+  });
+}
+
+function windowClock(): Date {
+  const now = new Date();
+  now.setUTCHours(23, 35, 0, 0);
+  return now;
+}
+
+async function pruneNow(env: QaEnv): Promise<Response> {
+  const db = requireDb(env);
+  const spanAttributes: SpanAttribute[] = [];
+  const tracing = new QaTracing(spanAttributes);
+  const recorder = createAbcdStageRecorder(tracing.getActiveSpan());
+  const stage: AbcdStageFn | undefined = recorder ? (id) => { recorder.mark(id); } : undefined;
+  const before = await db.prepare("SELECT COUNT(*) AS n FROM posts").first<{ n: number }>();
+  let result: Awaited<ReturnType<typeof pruneOldPostsBySize>> | null = null;
+  let error: string | null = null;
+  try {
+    result = await pruneOldPostsBySize(env, {
+      paidPlan: false,
+      limitMb: 0,
+      indexVerified: true,
+      now: windowClock,
+      ...(stage === undefined ? {} : { stage })
+    });
+  } catch (caught) {
+    error = messageOf(caught);
+  }
+  recorder?.flush();
+  const after = await db.prepare("SELECT COUNT(*) AS n FROM posts").first<{ n: number }>();
+  return jsonResponse({
+    ok: error === null,
+    spanAttributes,
+    result,
+    postsBefore: before ? before.n : null,
+    postsAfter: after ? after.n : null,
+    error
+  });
+}
+
+async function indexBuild(env: QaEnv): Promise<Response> {
+  const db = requireDb(env);
+  const token = new Date().toISOString();
+  await db
+    .prepare(
+      "INSERT INTO sync_state (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at"
+    )
+    .bind(DB_PRUNE_INDEX_STATE_KEY, token)
+    .run();
+  const spanAttributes: SpanAttribute[] = [];
+  const tracing = new QaTracing(spanAttributes);
+  const recorder = createAbcdStageRecorder(tracing.getActiveSpan());
+  const stage: AbcdStageFn | undefined = recorder ? (id) => { recorder.mark(id); } : undefined;
+  let result: Awaited<ReturnType<typeof buildAndVerifyReadStatesIndex>> | null = null;
+  let error: string | null = null;
+  try {
+    result = await buildAndVerifyReadStatesIndex(env, token, undefined, windowClock(), stage);
+  } catch (caught) {
+    error = messageOf(caught);
+  }
+  recorder?.flush();
+  return jsonResponse({ ok: error === null, spanAttributes, result, error });
+}
+
 async function handleControl(request: Request, env: QaEnv, url: URL): Promise<Response> {
   if (!authorized(url, env)) return jsonResponse({ ok: false, error: "forbidden" }, 403);
   try {
@@ -947,6 +1597,12 @@ async function handleControl(request: Request, env: QaEnv, url: URL): Promise<Re
       case "/__qa/seed":
         if (request.method !== "GET") return methodNotAllowed();
         return await seedRoute(url, env);
+      case "/__qa/seed-notify":
+        if (request.method !== "GET") return methodNotAllowed();
+        return await seedNotifyRoute(url, env);
+      case "/__qa/seed-backfill":
+        if (request.method !== "GET") return methodNotAllowed();
+        return await seedBackfillRoute(url, env);
       case "/__qa/reset-search":
         if (request.method !== "POST") return methodNotAllowed();
         return await resetSearchRoute(request, env);
@@ -956,6 +1612,24 @@ async function handleControl(request: Request, env: QaEnv, url: URL): Promise<Re
       case "/__qa/index-status":
         if (request.method !== "GET") return methodNotAllowed();
         return await indexStatus(url, env);
+      case "/__qa/stage-dict":
+        if (request.method !== "GET") return methodNotAllowed();
+        return stageDictionary();
+      case "/__qa/queue-produce":
+        if (request.method !== "GET") return methodNotAllowed();
+        return await queueProduce(url, env);
+      case "/__qa/queue-send-partial":
+        if (request.method !== "GET") return methodNotAllowed();
+        return await queueSendPartial(env);
+      case "/__qa/queue-consume":
+        if (request.method !== "POST") return methodNotAllowed();
+        return await queueConsume(request, env);
+      case "/__qa/prune":
+        if (request.method !== "GET") return methodNotAllowed();
+        return await pruneNow(env);
+      case "/__qa/index-build":
+        if (request.method !== "GET") return methodNotAllowed();
+        return await indexBuild(env);
       default:
         return jsonResponse({ ok: false, error: "unknown control route" }, 404);
     }
@@ -1005,7 +1679,9 @@ export default {
     const useProxy = round.logD1 || round.fail !== undefined || env.QA_D1_LOG === "1";
     const recorder = useProxy ? new QaD1Recorder(round.fail) : null;
     const baseDb = requireDb(env);
-    const roundEnv: Env = recorder ? { ...env, DB: new QaDb(baseDb, recorder) } : env;
+    const queue = round.queueRound ? new QaQueue() : null;
+    let roundEnv: Env = recorder ? { ...env, DB: new QaDb(baseDb, recorder) } : env;
+    if (queue) roundEnv = { ...roundEnv, INGEST_QUEUE: queue };
 
     const waitUntilPromises: Promise<unknown>[] = [];
     const spanAttributes: SpanAttribute[] = [];
@@ -1035,6 +1711,21 @@ export default {
     const originalRandom = Math.random;
     const fixedRandom = round.randomValue;
     if (fixedRandom !== undefined) Math.random = () => fixedRandom;
+    const originalFetch = globalThis.fetch;
+    let fetchPatched = false;
+    if (round.providerFail) {
+      // Local provider failure only: never reaches the real Brevo/Telegram
+      // endpoints, and is restored before the receipt POST.
+      globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
+        const input = args[0];
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://api.brevo.com/") || url.startsWith("https://api.telegram.org/")) {
+          return Promise.resolve(new Response("qa provider 503", { status: 503 }));
+        }
+        return originalFetch(...args);
+      }) as typeof fetch;
+      fetchPatched = true;
+    }
     try {
       try {
         await runScheduled(event, roundEnv, fakeCtx, options);
@@ -1043,6 +1734,7 @@ export default {
       }
       drain = await drainWaitUntil(waitUntilPromises);
     } finally {
+      if (fetchPatched) globalThis.fetch = originalFetch;
       Math.random = originalRandom;
     }
 
@@ -1071,6 +1763,9 @@ export default {
       role: resolveCronRole(event.cron),
       scheduledTime: event.scheduledTime,
       drawCalls: counter.calls,
+      version: version ?? null,
+      queueObservation: round.queueObservation,
+      queueSent: queue ? queue.sent.map((message) => message.items.length) : [],
       spanAttributes,
       d1Ops: recorder ? recorder.ops : [],
       d1Faults: recorder ? recorder.faults : { matched: 0, injected: 0 },

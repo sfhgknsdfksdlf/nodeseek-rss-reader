@@ -13,15 +13,17 @@ import { createRunContext, emitRunLog, emitRunMeasureLog, noteFirstInIsolate, sh
 import type { RunFieldValue } from "./observability";
 import { createD1Metrics, createMeasuredDb, snapshotD1Metrics, withPhase } from "./d1-metrics";
 import type { D1Metrics } from "./d1-metrics";
-import { backfillSearchIndexes, recordSearchIndexError } from "./search";
+import { backfillSearchIndexes, recordSearchIndexError, SEARCH_BACKFILL_BATCH } from "./search";
 import { getHighlightGroups, getInitialRulePayload } from "./rules";
 import { readValidatedBlockImport, readValidatedHighlightImport, readValidatedSubscriptionImport, validatePatternInput } from "./rule-import";
 import { getRssAttemptDiagnostics, recordCronTiming, safeSyncRss, testRssFetch } from "./rss";
 import { enqueueRss } from "./ingest-producer";
 import { processIngestMessage } from "./ingest-consumer";
 import { claimInlineSyncMinute } from "./inline-gate";
-import { abcdExperimentTag, annotateAbcdCut, annotateAbcdPath, getAbcdVersion, pickAbcdCut, pickAbcdCutV2FromBytes } from "./abcd-experiment";
-import type { AbcdCut } from "./abcd-experiment";
+import { abcdExperimentTag, annotateAbcdCut, annotateAbcdExperiment, annotateAbcdPath, getAbcdQueueObservationTag, getAbcdVersion, isAbcdC2SideCut, pickAbcdCut, pickAbcdCutV2FromBytes, pickAbcdCutV3FromBytes } from "./abcd-experiment";
+import type { AbcdCut, AbcdCutV3 } from "./abcd-experiment";
+import { createAbcdStageRecorder } from "./abcd-stages";
+import type { AbcdStageFn, AbcdStageRecorder } from "./abcd-stages";
 import type { IngestMessageV1 } from "./ingest-message";
 import { adminSettingsResponse, adminStatus, adminUsersResponse, deleteAdminUser, handleAdmin, isAdmin, runtimeSettings, updateAdminSettings } from "./settings";
 import { createSubscription, initializeNotificationCursor, processNotifications } from "./subscriptions";
@@ -530,13 +532,61 @@ export interface ScheduledOptions {
   drawCutBytes?: (length: number) => Uint8Array | readonly number[];
 }
 
+// Owns the single stage-bitmap flush. The delayed path sets `deferred` so the
+// outer handler does not flush while the waitUntil chain is still running; the
+// chain flushes after the lease release settles. `flush` is idempotent.
+export interface ScheduledStageFinalizer {
+  deferred: boolean;
+  flush(): void;
+}
+
+function activeSpanOf(ctx: ExecutionContext): Span | undefined {
+  const tracing = ctx.tracing;
+  return tracing && typeof tracing.getActiveSpan === "function" ? tracing.getActiveSpan() : undefined;
+}
+
+// The v3 experiment records the generation tag and the three fixed stage
+// attributes on every inline/queue invocation it observes; v1/v2/off take the
+// unchanged path (no span access here). The stage bitmap is flushed exactly
+// once: after an early return, or after the background chain and its lease
+// release settle (the waitUntil path marks release_delayed/release_failed
+// there), so a cut early-return still emits it and delayed stages are kept.
 export async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext, options?: ScheduledOptions): Promise<void> {
+  const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
+  const version = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
+  const queueTag = getAbcdQueueObservationTag(ingestMode, env.ABCD_EXPERIMENT);
+  let span: Span | undefined;
+  let recorder: AbcdStageRecorder | undefined;
+  if (version === "3" || queueTag !== undefined) {
+    span = activeSpanOf(ctx);
+    annotateAbcdExperiment(span, version === "3" ? abcdExperimentTag("3") : (queueTag ?? ""));
+    recorder = createAbcdStageRecorder(span);
+  }
+  const activeRecorder = recorder;
+  const stage: AbcdStageFn | undefined = activeRecorder ? (id) => { activeRecorder.mark(id); } : undefined;
+  let flushed = false;
+  const finalizer: ScheduledStageFinalizer = {
+    deferred: false,
+    flush(): void {
+      if (flushed) return;
+      flushed = true;
+      activeRecorder?.flush();
+    }
+  };
+  try {
+    await runScheduledInner(event, env, ctx, options, span, stage, finalizer);
+  } finally {
+    if (!finalizer.deferred) finalizer.flush();
+  }
+}
+
+async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: ExecutionContext, options: ScheduledOptions | undefined, invocationSpan: Span | undefined, abcdStage: AbcdStageFn | undefined, finalizer: ScheduledStageFinalizer): Promise<void> {
     const role = resolveCronRole(event.cron);
     const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
     const abcdVersion = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
     const abcdActive = abcdVersion !== undefined;
-    let abcdCut: AbcdCut | undefined;
-    let abcdSpan: Span | undefined;
+    let abcdCut: AbcdCut | AbcdCutV3 | undefined;
+    let abcdSpan: Span | undefined = invocationSpan;
     // MEASURE_CRON is a temporary inline-only switch. Flag off keeps the real
     // binding untouched; the swap below happens before the inline gate so the
     // gate claim itself is counted.
@@ -564,28 +614,39 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
         emitRunLog(run, "failed", "missing_db");
         throw new Error("Cloudflare D1 binding DB is missing");
       }
-      const claimed = await withPhase(metrics, "gate", () => claimInlineSyncMinute(env));
-      inlineClaim = claimed ? "won" : "duplicate";
+      // v3 observes the tag and nested stages for every inline invocation,
+      // including gate losers, so their path is attributable. v1/v2 keep
+      // fetching the span only after a gate win.
+      if (abcdVersion === "3") abcdStage?.("route");
+      const claim = await withPhase(metrics, "gate", () => claimInlineSyncMinute(env));
+      inlineClaim = claim.claimed ? "won" : "duplicate";
       if (measure) run.fields.inlineClaim = inlineClaim;
-      if (!claimed) {
+      if (!claim.claimed) {
+        abcdStage?.("gate_duplicate");
         emitRunLog(run, "skipped", "inline_tick_duplicate");
         return;
       }
+      abcdStage?.(claim.failOpen ? "gate_fail_open" : "gate_win");
       if (abcdActive && abcdVersion !== undefined) {
         // v1 reads one byte; v2 reads four and runs the bounded first-accept
-        // picker, falling back to D when all four bytes reject. The injected
-        // draw is only consulted here: off, queue, and gate losers never call it.
+        // picker, falling back to D when all four bytes reject; v3 reads four
+        // and selects one of sixteen equal slots from the last byte. The
+        // injected draw is only consulted here: off and queue never call it.
         const drawCutBytes = options?.drawCutBytes ?? ((length: number): Uint8Array => crypto.getRandomValues(new Uint8Array(length)));
         if (abcdVersion === "1") {
           const bytes = drawCutBytes(1);
           abcdCut = pickAbcdCut(Number(bytes[0] ?? 0));
-        } else {
+        } else if (abcdVersion === "2") {
           abcdCut = pickAbcdCutV2FromBytes(Array.from(drawCutBytes(4)));
+        } else {
+          abcdCut = pickAbcdCutV3FromBytes(Array.from(drawCutBytes(4)));
         }
         // getActiveSpan is documented but absent from the pinned type package;
         // guard it so a type/runtime drift can never crash a cut invocation.
-        const tracing = ctx.tracing;
-        abcdSpan = tracing && typeof tracing.getActiveSpan === "function" ? tracing.getActiveSpan() : undefined;
+        if (abcdVersion !== "3") {
+          const tracing = ctx.tracing;
+          abcdSpan = tracing && typeof tracing.getActiveSpan === "function" ? tracing.getActiveSpan() : undefined;
+        }
         annotateAbcdCut(abcdSpan, abcdCut, abcdExperimentTag(abcdVersion));
         if (abcdCut === "A") {
           annotateAbcdPath(abcdSpan, "A", abcdExperimentTag(abcdVersion));
@@ -598,7 +659,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
           emitRunLog(run, "failed", "missing_db");
           return;
         }
-        await runNotificationCron(env, ctx, run);
+        await runNotificationCron(env, ctx, run, abcdStage);
         return;
       }
       if (role === "maintenance") {
@@ -606,7 +667,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
           emitRunLog(run, "failed", "missing_db");
           return;
         }
-        await runMaintenanceCron(env, ctx, run);
+        await runMaintenanceCron(env, ctx, run, abcdStage);
         return;
       }
       if (role !== "sync") {
@@ -624,11 +685,14 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
     };
 
     let context: CronStateSnapshot;
+    abcdStage?.("state_read");
+    if (ingestMode === "queue") abcdStage?.("shared_state");
     try {
       context = await withPhase(metrics, "state", () => readCronState(env));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (isQuotaStop(error)) {
+        abcdStage?.("quota_blocked");
         console.error("d1_daily_write_quota_exhausted", "initial_state", message);
       } else {
         console.error("readCronState failed; skipping scheduled work", message);
@@ -647,6 +711,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
     // starts normal work: this invocation ends unconditionally after one
     // recovery attempt, whatever state (or error) it produces.
     if (!indexState.invalid && indexState.value === "1") {
+      abcdStage?.("state_recovery");
       try {
         await withPhase(metrics, "state", () => recoverIndexState(env, indexState));
       } catch (error) {
@@ -664,6 +729,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
     let paidKnown = false;
     let paidPlan = false;
     let limitMb = 0;
+    abcdStage?.("settings_read");
     try {
       const pruneSettings = await withPhase(metrics, "settings", () => readPruneSettings(env));
       paidPlan = pruneSettings.paidPlan;
@@ -671,6 +737,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       paidKnown = true;
     } catch (error) {
       if (isQuotaStop(error)) {
+        abcdStage?.("quota_blocked");
         console.error("prune settings read hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
         abcdPath("failed");
         emitRunLog(run, "failed", "settings_quota");
@@ -682,10 +749,12 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
     }
 
     let sizeProbe: number | null = null;
+    abcdStage?.("size_probe");
     try {
       sizeProbe = await withPhase(metrics, "size", () => readDatabaseSizeBytes(env));
     } catch (error) {
       if (isQuotaStop(error)) {
+        abcdStage?.("quota_blocked");
         console.error("readDatabaseSizeBytes hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
         abcdPath("failed");
         emitRunLog(run, "failed", "size_probe_quota");
@@ -694,13 +763,21 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       console.error("readDatabaseSizeBytes before sync failed", error instanceof Error ? error.message : String(error));
     }
     const maxNewPosts = decideMaxNewPosts({ sizeBytes: sizeProbe, paid: paidKnown ? paidPlan : null });
+    abcdStage?.("cap_decision");
+    if (abcdCut === "B_state_prelease") {
+      abcdPath("B_state_prelease");
+      return;
+    }
 
     let leaseToken: string | null = null;
+    abcdStage?.("lease_acquire");
+    if (ingestMode === "queue") abcdStage?.("shared_lease");
     try {
       leaseToken = await withPhase(metrics, "lease", () => acquirePruneLease(env));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (isQuotaStop(error)) {
+        abcdStage?.("quota_blocked");
         console.error("d1_daily_write_quota_exhausted", "acquire_lease", message);
       } else {
         console.error("acquirePruneLease failed; skipping normal cron work", message);
@@ -710,14 +787,15 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       return;
     }
     if (!leaseToken) {
+      abcdStage?.("lease_contended");
       console.warn("prune lease is held by another invocation; skipping RSS, claim, and prune");
       emitRunLog(run, "skipped", "lease_held");
       return;
     }
     const token = leaseToken;
     // Lease release stays the last plain call and never consumes the budget.
-    const releaseLease = async (): Promise<void> => {
-      await withPhase(metrics, "lease", () => releasePruneLease(env, token));
+    const releaseLease = async (): Promise<boolean> => {
+      return withPhase(metrics, "lease", () => releasePruneLease(env, token));
     };
     const measureInput = (): CronMeasureInput => ({
       cron: event.cron,
@@ -742,12 +820,18 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
     let backgroundChain: Promise<void> | null = null;
 
     try {
+      if (abcdCut === "B_lease_acquire") {
+        abcdPath("B_lease_acquire");
+        return;
+      }
       let stateAfterLease: { indexState: IndexStateSnapshot; searchComplete: number; firstSyncDone: boolean };
+      abcdStage?.("postlease_snapshot");
       try {
         stateAfterLease = await withPhase(metrics, "state", () => readIndexStateAfterLease(env));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (isQuotaStop(error)) {
+          abcdStage?.("quota_blocked");
           console.error("d1_daily_write_quota_exhausted", "state_after_lease", message);
         } else {
           console.error("readIndexStateAfterLease after lease failed; aborting", message);
@@ -757,6 +841,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
         return;
       }
       if (indexStateChanged(stateAfterLease.indexState, indexState)) {
+        abcdStage?.("snapshot_changed");
         console.warn("db_prune_index_state changed after lease acquisition; aborting normal work");
         emitRunLog(run, "skipped", "index_state_changed");
         return;
@@ -771,20 +856,22 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       if (abcdCut === "D") abcdPath("D");
       else if (abcdCut === "D_no_fts") abcdPath("D_no_fts");
       const result = ingestMode === "queue"
-        ? await enqueueRss(env, maxNewPosts === undefined ? undefined : { maxNewPosts })
+        ? await enqueueRss(env, { ...(maxNewPosts === undefined ? {} : { maxNewPosts }), ...(abcdStage === undefined ? {} : { stage: abcdStage }) })
         : await withPhase(metrics, "sync", () => safeSyncRss(env, {
           maxNewPosts,
           searchComplete,
           firstSyncDone: stateAfterLease.firstSyncDone,
-          abcdCut: abcdCut === "C" || abcdCut === "C2" ? abcdCut : undefined,
-          skipSearchIndex: abcdCut === "D_no_fts"
+          abcdCut: isAbcdC2SideCut(abcdCut) ? abcdCut : undefined,
+          skipSearchIndex: abcdCut === "D_no_fts",
+          ...(abcdStage === undefined ? {} : { stage: abcdStage })
         }));
       if (!result.ok && isQuotaStop(result.error)) {
+        abcdStage?.("quota_blocked");
         console.error("RSS sync hit D1 daily write quota; ending invocation", String(result.error ?? ""));
         emitRunLog(run, "failed", "rss_quota");
         return;
       }
-      if (abcdCut === "C" || abcdCut === "C2") {
+      if (isAbcdC2SideCut(abcdCut)) {
         abcdPath(result.ok ? abcdCut : "failed");
         return;
       }
@@ -795,7 +882,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       }
       if (ingestMode === "inline" && result.firstSync) {
         try {
-          await withPhase(metrics, "notifications", () => initializeNotificationCursor(env));
+          await withPhase(metrics, "notifications", () => initializeNotificationCursor(env, abcdStage));
         } catch (error) {
           if (isQuotaStop(error)) {
             console.error("initializeNotificationCursor hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
@@ -806,6 +893,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
         }
       }
 
+      abcdStage?.("prefix_budget");
       const estimatedPrefix = estimatePrefixQueries(result, ingestMode);
       // An over-cap prefix must never be followed by a post-budget phase: the
       // remaining work (cleanup/timing/release) is already inside the prefix.
@@ -820,7 +908,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       if (!prefixOverCap && ingestMode === "inline" && result.ok && !result.firstSync) {
         const notificationsStartedAt = Date.now();
         try {
-          const notifications = await withPhase(metrics, "notifications", () => processNotifications(env, budget));
+          const notifications = await withPhase(metrics, "notifications", () => processNotifications(env, budget, undefined, abcdStage));
           notificationTimings = {
             totalMs: Date.now() - notificationsStartedAt,
             compileMs: notifications.compileMs,
@@ -845,6 +933,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
 
       let leaseHeld = false;
       if (!prefixOverCap) {
+        abcdStage?.("refresh_before_claim");
         try {
           leaseHeld = await withPhase(metrics, "lease", () => refreshPruneLease(env, token));
         } catch (error) {
@@ -872,8 +961,10 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
           console.warn("query headroom insufficient for claim+DDL+verify+failure cleanup; staying 0", JSON.stringify({ remaining: budgetRemaining(budget) }));
         } else {
           try {
+            abcdStage?.("state_reread");
             const fresh = await withPhase(metrics, "state", () => readIndexState(env, budget));
             if (!fresh.invalid && fresh.value === "0" && canClaimIndexBuild(fresh)) {
+              abcdStage?.("claim");
               const claim = await withPhase(metrics, "state", () => claimIndexBuild(env, fresh.updatedAt, budget));
               if (claimAbortsNormalWork(claim.status) || (claim.status === "claimed" && !claim.token)) {
                 // The claim may have committed 0 -> 1 but the response was
@@ -885,7 +976,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
               if (claim.status === "claimed" && claim.token) {
                 maintenanceInvocation = true;
                 const claimToken = claim.token;
-                await withPhase(metrics, "state", () => buildAndVerifyReadStatesIndex(env, claimToken, budget));
+                await withPhase(metrics, "state", () => buildAndVerifyReadStatesIndex(env, claimToken, budget, undefined, abcdStage));
               }
             }
           } catch (error) {
@@ -906,9 +997,10 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       const cleanupStartedAt = Date.now();
       cleanupRan = true;
       let cleanupOldDataMs = 0;
+      abcdStage?.("cleanup_gate");
       try {
         await withPhase(metrics, "cleanup", () => runIsolated("cleanupOldData", async () => {
-          await cleanupOldData(env);
+          await cleanupOldData(env, abcdStage);
         }));
       } catch (error) {
         if (isQuotaStop(error)) {
@@ -921,7 +1013,10 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       cleanupOldDataMs = Date.now() - cleanupStartedAt;
 
       const forceTiming = !result.ok || !notificationsOk;
-      if (shouldRecordCronTiming(forceTiming, Math.random())) {
+      abcdStage?.("timing_decision");
+      const timingChosen = shouldRecordCronTiming(forceTiming, Math.random());
+      abcdStage?.(timingChosen ? (forceTiming ? "timing_forced" : "timing_sampled") : "timing_not_written");
+      if (timingChosen) {
         try {
           await withPhase(metrics, "timing", () => runIsolated("recordCronTiming", async () => {
             await recordCronTiming(env, {
@@ -971,9 +1066,11 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       }
 
       const pruneWindowOpen = !prefixOverCap && settingsOk && !indexState.invalid && indexState.value === "2" && isPruneWindow();
+      abcdStage?.("prune_admit");
       let prune: PruneRunResult | null = null;
       if (pruneWindowOpen) {
         let stillHeld = false;
+        abcdStage?.("refresh_before_prune");
         try {
           stillHeld = await withPhase(metrics, "lease", () => refreshPruneLease(env, token));
         } catch (error) {
@@ -996,7 +1093,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
         } else {
           try {
             pruneCalled = true;
-            prune = await withPhase(metrics, "prune", () => pruneOldPostsBySize(env, { indexState, paidPlan, limitMb, budget }));
+            prune = await withPhase(metrics, "prune", () => pruneOldPostsBySize(env, { indexState, paidPlan, limitMb, budget, stage: abcdStage }));
           } catch (error) {
             if (isQuotaStop(error)) {
               console.error("pruneOldPostsBySize hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
@@ -1021,6 +1118,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
           ? context.pruneActive
           : false;
 
+      abcdStage?.("bg_plan");
       const backgroundPlan = planBackgroundTasks({
         pruneCalled: pruneWindowOpen,
         pruneActive,
@@ -1036,7 +1134,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
             let canBackfill = true;
             if (wantOrphans) {
               try {
-                await withPhase(metrics, "background", () => cleanupFtsOrphans(env, { paidPlan, limitMb, blockedFull: context.blockedFull, orphansPending: context.ftsOrphansPending, budget }));
+                await withPhase(metrics, "background", () => cleanupFtsOrphans(env, { paidPlan, limitMb, blockedFull: context.blockedFull, orphansPending: context.ftsOrphansPending, budget, ...(abcdStage === undefined ? {} : { stage: abcdStage }) }));
               } catch (error) {
                 if (isQuotaStop(error)) {
                   markDailyWriteQuotaExhausted(budget);
@@ -1056,13 +1154,14 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
                 consumeQuery(budget);
                 consumeQuery(budget);
                 backfillCalled = true;
-                await withPhase(metrics, "background", () => backfillSearchIndexes(env));
+                await withPhase(metrics, "background", () => backfillSearchIndexes(env, SEARCH_BACKFILL_BATCH, abcdStage));
               } catch (error) {
                 if (isQuotaStop(error)) {
                   markDailyWriteQuotaExhausted(budget);
                   console.error("backfillSearchIndexes hit D1 daily write quota; stopping background chain", error instanceof Error ? error.message : String(error));
                 } else {
                   try {
+                    abcdStage?.("error_record");
                     await withPhase(metrics, "background", () => recordSearchIndexError(env, error, budget));
                   } catch (recordError) {
                     if (isQuotaStop(recordError)) {
@@ -1087,24 +1186,39 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
       emitRunLog(run, "failed", "unhandled");
       throw error;
     } finally {
+      abcdStage?.("finally_release");
       if (backgroundChain) {
+        finalizer.deferred = true;
+        const settled = backgroundChain.then(releaseLease, releaseLease).then(
+          (released) => {
+            abcdStage?.(released ? "release_delayed" : "release_failed");
+          },
+          () => {
+            abcdStage?.("release_failed");
+          }
+        );
+        const finished = settled.then(
+          () => { finalizer.flush(); },
+          () => { finalizer.flush(); }
+        );
         if (measure) {
-          const settled = backgroundChain.then(releaseLease, releaseLease);
-          ctx.waitUntil(settled.then(emitMeasure, (error: unknown) => {
+          ctx.waitUntil(finished.then(emitMeasure, (error: unknown) => {
             emitMeasure();
             throw error;
           }));
         } else {
-          ctx.waitUntil(backgroundChain.then(releaseLease, releaseLease));
+          ctx.waitUntil(finished);
         }
       } else if (measure) {
         try {
-          await releaseLease();
+          const released = await releaseLease();
+          abcdStage?.(released ? "release_direct" : "release_failed");
         } finally {
           emitMeasure();
         }
       } else {
-        await releaseLease();
+        const released = await releaseLease();
+        abcdStage?.(released ? "release_direct" : "release_failed");
       }
     }
 }
@@ -1123,33 +1237,51 @@ export default {
   scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     return runScheduled(event, env, ctx);
   },
-  async queue(batch: MessageBatch<IngestMessageV1>, env: Env): Promise<void> {
+  async queue(batch: MessageBatch<IngestMessageV1>, env: Env, ctx?: ExecutionContext): Promise<void> {
     const run = createRunContext("consumer", noteFirstInIsolate());
+    const queueTag = getAbcdQueueObservationTag("queue", env.ABCD_EXPERIMENT);
+    let recorder: AbcdStageRecorder | undefined;
+    let stage: AbcdStageFn | undefined;
+    if (queueTag) {
+      const tracing = ctx?.tracing;
+      const span = tracing && typeof tracing.getActiveSpan === "function" ? tracing.getActiveSpan() : undefined;
+      annotateAbcdExperiment(span, queueTag);
+      recorder = createAbcdStageRecorder(span);
+      const activeRecorder = recorder;
+      stage = activeRecorder ? (id) => { activeRecorder.mark(id); } : undefined;
+    }
     let ackCount = 0;
     let retryCount = 0;
     let inserted = 0;
     let indexed = 0;
     let skipped = 0;
     let itemCount = 0;
-    for (const message of batch.messages) {
-      itemCount += Array.isArray(message.body?.items) ? message.body.items.length : 0;
-      try {
-        const result = await processIngestMessage(env, message.body);
-        if (!result.ok) {
+    try {
+      for (const message of batch.messages) {
+        itemCount += Array.isArray(message.body?.items) ? message.body.items.length : 0;
+        try {
+          const result = await processIngestMessage(env, message.body, stage);
+          if (!result.ok) {
+            stage?.("ack_or_retry");
+            message.retry();
+            retryCount += 1;
+            continue;
+          }
+          stage?.("ack_or_retry");
+          message.ack();
+          ackCount += 1;
+          inserted += result.inserted;
+          indexed += result.indexed;
+          skipped += result.skipped;
+        } catch (error) {
+          stage?.("ack_or_retry");
+          console.error("ingest consumer failed", error instanceof Error ? error.message : String(error));
           message.retry();
           retryCount += 1;
-          continue;
         }
-        message.ack();
-        ackCount += 1;
-        inserted += result.inserted;
-        indexed += result.indexed;
-        skipped += result.skipped;
-      } catch (error) {
-        console.error("ingest consumer failed", error instanceof Error ? error.message : String(error));
-        message.retry();
-        retryCount += 1;
       }
+    } finally {
+      recorder?.flush();
     }
     run.fields.itemCount = itemCount;
     run.fields.insertedCount = inserted;

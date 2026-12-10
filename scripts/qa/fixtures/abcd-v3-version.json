@@ -1,0 +1,18 @@
+{
+  "name": "abcd-experiment.getAbcdVersion v3 exact gate",
+  "module": "abcd-experiment",
+  "export": "getAbcdVersion",
+  "cases": [
+    { "name": "inline exact 3 is v3", "args": ["inline", "3"], "expect": "3" },
+    { "name": "inline padded 3 stays off", "args": ["inline", " 3 "] },
+    { "name": "queue mode is off even with 3", "args": ["queue", "3"] },
+    { "name": "inline exact 2 stays v2", "args": ["inline", "2"], "expect": "2" },
+    { "name": "inline strict 1 stays v1", "args": ["inline", "1"], "expect": "1" },
+    { "name": "inline whitespace 1 is v1", "args": ["inline", " 1 "], "expect": "1" },
+    { "name": "inline padded 2 stays off", "args": ["inline", " 2 "] },
+    { "name": "inline 0 stays off", "args": ["inline", "0"] },
+    { "name": "inline true stays off", "args": ["inline", "true"] },
+    { "name": "inline empty stays off", "args": ["inline", ""] },
+    { "name": "inline absent stays off", "args": ["inline"] }
+  ]
+}
