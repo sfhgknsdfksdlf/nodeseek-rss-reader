@@ -42,7 +42,36 @@ interface QaEnv extends Env {
   QA_D1_LOG?: string;
 }
 
-type D1FailKind = "dedupe-once" | "fts-once" | "posts-once" | "release-once" | "fts-repair-once" | "fts-prepare-once" | "pushlog-once";
+type D1FailKind =
+  | "dedupe-once"
+  | "fts-once"
+  | "posts-once"
+  | "release-once"
+  | "fts-repair-once"
+  | "fts-prepare-once"
+  | "pushlog-once"
+  // Fails the merged cron-preflight batch exactly once; the invocation then
+  // falls back to the three separate reads and must continue syncing.
+  | "preflight-once"
+  // Fails the merged batch and the readCronState fallback read, ending the
+  // invocation before any sync (the "fallback also failed" end state).
+  | "preflight-fallback-once";
+
+// Deterministic clock modes for the prune-window seam (`ScheduledOptions.now`).
+// Times are anchored to the dispatch day in UTC so seeds stay same-day.
+type ClockMode =
+  | "outside"
+  | "window"
+  | "boundary-232959"
+  | "boundary-2330"
+  | "boundary-0000"
+  // Window time until the first prune delete batch is observed, midnight after.
+  | "window-then-midnight";
+
+interface ClockState {
+  now(): Date;
+  flipMidnight(): void;
+}
 
 interface RoundParams {
   roundId: string;
@@ -55,6 +84,11 @@ interface RoundParams {
   queueRound: boolean;
   providerFail: boolean;
   randomValue?: number;
+  clockIso?: string;
+  clockMode?: ClockMode;
+  // QA-only override for the `SELECT 1` size probe, so the windowed prune can
+  // run against the small local database without seeding hundreds of MB.
+  fakeSizeBytes?: number;
 }
 
 interface SpanAttribute {
@@ -98,6 +132,12 @@ interface ControlSnapshot {
   pushLogs: number;
   fts: string[];
   lease: string | null;
+  indexState: string | null;
+  indexStateUpdatedAt: string | null;
+  pruneActive: boolean;
+  deletedToday: number;
+  blockedFull: boolean;
+  lastCronTiming: unknown;
 }
 
 interface D1OpLog {
@@ -306,6 +346,8 @@ function parseFail(value: string | null): D1FailKind | null | undefined {
     case "fts-repair-once":
     case "fts-prepare-once":
     case "pushlog-once":
+    case "preflight-once":
+    case "preflight-fallback-once":
       return value;
     default:
       return null;
@@ -473,12 +515,41 @@ class QaD1Recorder {
   private readonly metas = new WeakMap<object, StatementMeta>();
   private readonly fail: D1FailKind | undefined;
   private readonly leaseAliases = new Map<string, string>();
+  private readonly fakeSizeBytes: number | undefined;
+  private readonly onPruneDeleteBatch: (() => void) | undefined;
+  private pruneDeleteSeen = false;
   private nextOpId = 1;
   private nextLeaseAlias = 1;
   private readonly injectedKinds = new Set<string>();
 
-  constructor(fail: D1FailKind | undefined) {
+  constructor(
+    fail: D1FailKind | undefined,
+    options: { fakeSizeBytes?: number; onPruneDeleteBatch?: () => void } = {}
+  ) {
     this.fail = fail;
+    this.fakeSizeBytes = options.fakeSizeBytes;
+    this.onPruneDeleteBatch = options.onPruneDeleteBatch;
+  }
+
+  // Overrides the `SELECT 1` size probe so the windowed prune can observe a
+  // database above its trigger threshold without seeding hundreds of MB.
+  applySize<T>(result: D1Result<T>): D1Result<T> {
+    if (this.fakeSizeBytes === undefined) return result;
+    return { ...result, meta: { ...result.meta, size_after: this.fakeSizeBytes } };
+  }
+
+  private notePruneDelete(): void {
+    if (this.pruneDeleteSeen) return;
+    this.pruneDeleteSeen = true;
+    this.onPruneDeleteBatch?.();
+  }
+
+  noteDeleteBatch(metas: readonly StatementMeta[]): void {
+    if (metas.some((meta) => meta.normalizedSql.startsWith("DELETE FROM POSTS WHERE"))) this.notePruneDelete();
+  }
+
+  noteDeleteRun(normalizedSql: string): void {
+    if (normalizedSql.startsWith("DELETE FROM POSTS WHERE")) this.notePruneDelete();
   }
 
   register(wrapper: object, meta: StatementMeta): void {
@@ -607,6 +678,19 @@ class QaD1Recorder {
   }
 
   batchFault(metas: readonly StatementMeta[]): Error | null {
+    if (this.fail === "release-once") {
+      const release = metas.some(
+        (meta) => meta.normalizedSql.startsWith(LEASE_RELEASE_PREFIX) && meta.values.includes(DB_PRUNE_LEASE_KEY)
+      );
+      if (!release) return null;
+      this.faults.matched += 1;
+      return this.inject("release-once");
+    }
+    if (this.fail === "preflight-once" || this.fail === "preflight-fallback-once") {
+      if (!metas.some((meta) => meta.normalizedSql.includes("AS INDEX_VALUE"))) return null;
+      this.faults.matched += 1;
+      return this.inject("preflight:merged");
+    }
     if (this.fail !== "fts-once" && this.fail !== "posts-once" && this.fail !== "fts-repair-once") return null;
     const present =
       this.fail === "posts-once"
@@ -617,9 +701,16 @@ class QaD1Recorder {
     return this.inject(this.fail === "fts-repair-once" ? "fts-repair-once:batch" : this.fail);
   }
 
-  // Fails the prune-lease conditional release exactly once. This is a QA-only
-  // failure injection: production semantics are unchanged, it only lets the
-  // harness prove that a failed release is reported as `release_failed`.
+  firstFault(normalizedSql: string): Error | null {
+    if (this.fail !== "preflight-fallback-once") return null;
+    if (!normalizedSql.includes("AS INDEX_VALUE")) return null;
+    this.faults.matched += 1;
+    return this.inject("preflight:state");
+  }
+
+  // Fails the prune-lease release exactly once (raw batch or single run). This
+  // is a QA-only failure injection: production semantics are unchanged, it only
+  // lets the harness prove that a failed release leaves the lease in place.
   runFault(normalizedSql: string, values: readonly unknown[]): Error | null {
     if (this.fail === "release-once") {
       if (!normalizedSql.startsWith(LEASE_RELEASE_PREFIX)) return null;
@@ -689,6 +780,11 @@ class QaStatement implements D1PreparedStatement {
   async first<T = unknown>(colName?: string): Promise<T | null> {
     const entry = this.recorder.log("first", this.sql, this.argsCount, this.values);
     try {
+      const fault = this.recorder.firstFault(normalizeSql(this.sql));
+      if (fault) {
+        entry.error = fault.message;
+        throw fault;
+      }
       if (typeof colName === "string") return await this.real.first<T>(colName);
       return await this.real.first<T>();
     } catch (error) {
@@ -700,14 +796,16 @@ class QaStatement implements D1PreparedStatement {
   async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
     const entry = this.recorder.log("run", this.sql, this.argsCount, this.values);
     try {
-      const fault = this.recorder.runFault(normalizeSql(this.sql), this.values);
+      const normalized = normalizeSql(this.sql);
+      const fault = this.recorder.runFault(normalized, this.values);
       if (fault) {
         entry.error = fault.message;
         throw fault;
       }
+      this.recorder.noteDeleteRun(normalized);
       const result = await this.real.run<T>();
       entry.changes = changesOf(result);
-      return result;
+      return this.recorder.applySize(result);
     } catch (error) {
       if (!entry.error) entry.error = messageOf(error);
       throw error;
@@ -772,8 +870,12 @@ class QaDb implements D1Database {
         entry.error = fault.message;
         throw fault;
       }
+      this.recorder.noteDeleteBatch(metas);
       const realStatements = statements.map((statement) => this.recorder.realOf(statement));
-      const results = await this.realDb.batch<T>(realStatements);
+      const rawResults = await this.realDb.batch<T>(realStatements);
+      const results = rawResults.map((result, index) =>
+        metas[index]?.normalizedSql === "SELECT 1" ? this.recorder.applySize(result) : result
+      );
       entry.statements = metas.map((meta, index) => ({
         sql: displaySql(meta.sql),
         changes: changesOf(results[index]),
@@ -896,7 +998,9 @@ async function seedEmpty(db: D1Database): Promise<void> {
 
 async function seedPruneCandidates(db: D1Database, count: number): Promise<void> {
   await seedDefault(db, true, false, true);
-  const old = new Date(Date.now() - 3 * 86400 * 1000).toISOString();
+  // Fixed far-past timestamps keep seeded candidates OLDER than the RSS fixture
+  // pubDate, so a freshly synced post never displaces them on the first page.
+  const old = new Date(Date.UTC(2020, 0, 1)).toISOString();
   const stamp = Date.now();
   const statements: D1PreparedStatement[] = [];
   for (let index = 0; index < count; index += 1) {
@@ -921,6 +1025,50 @@ async function seedPruneCandidates(db: D1Database, count: number): Promise<void>
   await db.batch(statements);
 }
 
+function parseClockMode(value: string | null): ClockMode | null {
+  switch (value) {
+    case "outside":
+    case "window":
+    case "boundary-232959":
+    case "boundary-2330":
+    case "boundary-0000":
+    case "window-then-midnight":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function parseClock(url: URL): { clockIso?: string; clockMode?: ClockMode; error: string | null } {
+  const clockRaw = url.searchParams.get("clock");
+  const clockModeRaw = url.searchParams.get("clockMode");
+  if (clockRaw !== null && clockRaw !== "" && clockModeRaw !== null && clockModeRaw !== "") {
+    return { error: "clock and clockMode are mutually exclusive" };
+  }
+  if (clockRaw !== null && clockRaw !== "") {
+    const parsed = new Date(clockRaw);
+    if (!Number.isFinite(parsed.getTime())) return { error: "clock must be an ISO timestamp" };
+    return { clockIso: parsed.toISOString(), error: null };
+  }
+  if (clockModeRaw !== null && clockModeRaw !== "") {
+    const mode = parseClockMode(clockModeRaw);
+    if (!mode) {
+      return { error: "clockMode must be outside, window, boundary-232959, boundary-2330, boundary-0000, or window-then-midnight" };
+    }
+    return { clockMode: mode, error: null };
+  }
+  return { error: null };
+}
+
+function parseFakeSize(url: URL): { fakeSizeBytes?: number; error: string | null } {
+  const raw = url.searchParams.get("fakeSize");
+  if (raw === null || raw === "") return { error: null };
+  if (!/^\d+$/.test(raw)) return { error: "fakeSize must be a non-negative integer" };
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) return { error: "fakeSize is out of range" };
+  return { fakeSizeBytes: value, error: null };
+}
+
 async function beginRound(url: URL, env: QaEnv): Promise<Response> {
   const roundId = url.searchParams.get("round");
   if (!roundId || roundId.length > 200) return badRequest("round is required (max 200 chars)");
@@ -940,6 +1088,10 @@ async function beginRound(url: URL, env: QaEnv): Promise<Response> {
     if (randomRaw !== "0" && randomRaw !== "1") return badRequest("random must be 0, 1, or absent");
     randomValue = Number(randomRaw);
   }
+  const clockParsed = parseClock(url);
+  if (clockParsed.error) return badRequest(clockParsed.error);
+  const sizeParsed = parseFakeSize(url);
+  if (sizeParsed.error) return badRequest(sizeParsed.error);
   const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
   const version = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
   const queueTag = getAbcdQueueObservationTag(ingestMode, env.ABCD_EXPERIMENT);
@@ -961,43 +1113,59 @@ async function beginRound(url: URL, env: QaEnv): Promise<Response> {
   }
   const providerFail = providerRaw === "1";
   const fail = parseFail(url.searchParams.get("fail"));
-  if (fail === null) return badRequest("fail must be dedupe-once, fts-once, posts-once, release-once, fts-repair-once, fts-prepare-once, pushlog-once, or absent");
+  if (fail === null) {
+    return badRequest("fail must be dedupe-once, fts-once, posts-once, release-once, fts-repair-once, fts-prepare-once, pushlog-once, preflight-once, preflight-fallback-once, or absent");
+  }
   const logD1 = parseLog(url.searchParams.get("log"));
   if (logD1 === null) return badRequest("log must be 1, 0, or absent");
+  const roundBase = {
+    fail,
+    logD1,
+    providerFail,
+    randomValue,
+    clockIso: clockParsed.clockIso,
+    clockMode: clockParsed.clockMode,
+    fakeSizeBytes: sizeParsed.fakeSizeBytes
+  };
+  const clockEcho = {
+    clock: clockParsed.clockIso ?? null,
+    clockMode: clockParsed.clockMode ?? null,
+    fakeSize: sizeParsed.fakeSizeBytes ?? null
+  };
   if (off) {
     if (cutRaw !== null) return badRequest("cut is mutually exclusive with off=1");
     if (queueRound) return badRequest("queue=1 is mutually exclusive with off=1");
     if (version !== undefined || queueTag !== undefined) {
       return badRequest("off=1 requires ABCD_EXPERIMENT to be off");
     }
-    currentRound = { roundId, cut: undefined, fail, logD1, off: true, probe: true, queueObservation: false, queueRound: false, providerFail, randomValue };
-    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: true, probe: true, queueObservation: false, queueRound: false, random: randomValue ?? null });
+    currentRound = { ...roundBase, roundId, cut: undefined, off: true, probe: true, queueObservation: false, queueRound: false };
+    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: true, probe: true, queueObservation: false, queueRound: false, random: randomValue ?? null, ...clockEcho });
   }
   if (observe) {
     if (ingestMode !== "queue") return badRequest("observe=1 requires INGEST_MODE=queue");
     if (cutRaw !== null) return badRequest("cut is not allowed for queue observation");
-    currentRound = { roundId, cut: undefined, fail, logD1, off: false, probe: true, queueObservation: true, queueRound, providerFail, randomValue };
-    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: false, probe: true, queueObservation: true, queueRound, random: randomValue ?? null });
+    currentRound = { ...roundBase, roundId, cut: undefined, off: false, probe: true, queueObservation: true, queueRound };
+    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: false, probe: true, queueObservation: true, queueRound, random: randomValue ?? null, ...clockEcho });
   }
   if (version !== undefined) {
     if (queueRound) return badRequest("queue=1 requires INGEST_MODE=queue");
     if (version === "3") {
       const cut = parseCutV3(cutRaw);
       if (!cut) return badRequest("cut is required and must be a v3 cut");
-      currentRound = { roundId, cut, fail, logD1, off: false, probe, queueObservation: false, queueRound: false, providerFail, randomValue };
-      return jsonResponse({ ok: true, round: roundId, cut, version, off: false, probe, queueObservation: false, queueRound: false, random: randomValue ?? null });
+      currentRound = { ...roundBase, roundId, cut, off: false, probe, queueObservation: false, queueRound: false };
+      return jsonResponse({ ok: true, round: roundId, cut, version, off: false, probe, queueObservation: false, queueRound: false, random: randomValue ?? null, ...clockEcho });
     }
     const cut = parseCut(cutRaw);
     if (!cut) return badRequest("cut is required and must be one of A,B,C2,C,D,D_no_fts");
     const allowed = version === "1" ? V1_CUTS : V2_CUTS;
     if (!allowed.has(cut)) return badRequest(`cut ${cut} is not valid for ABCD_EXPERIMENT=${version}`);
-    currentRound = { roundId, cut, fail, logD1, off: false, probe, queueObservation: false, queueRound: false, providerFail, randomValue };
-    return jsonResponse({ ok: true, round: roundId, cut, version, off: false, probe, queueObservation: false, queueRound: false, random: randomValue ?? null });
+    currentRound = { ...roundBase, roundId, cut, off: false, probe, queueObservation: false, queueRound: false };
+    return jsonResponse({ ok: true, round: roundId, cut, version, off: false, probe, queueObservation: false, queueRound: false, random: randomValue ?? null, ...clockEcho });
   }
   if (queueTag !== undefined) {
     if (cutRaw !== null) return badRequest("cut is not allowed for queue-v3 observation");
-    currentRound = { roundId, cut: undefined, fail, logD1, off: false, probe: true, queueObservation: true, queueRound, providerFail, randomValue };
-    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: false, probe: true, queueObservation: true, queueRound, random: randomValue ?? null });
+    currentRound = { ...roundBase, roundId, cut: undefined, off: false, probe: true, queueObservation: true, queueRound };
+    return jsonResponse({ ok: true, round: roundId, cut: null, version: null, off: false, probe: true, queueObservation: true, queueRound, random: randomValue ?? null, ...clockEcho });
   }
   return badRequest('ABCD_EXPERIMENT must be exact "1", "2", or "3" to begin a round');
 }
@@ -1018,7 +1186,7 @@ async function clearGate(env: QaEnv): Promise<Response> {
 
 async function controlSnapshot(env: QaEnv): Promise<Response> {
   const db = requireDb(env);
-  const [markerRow, lastSyncRow, postsRow, maxPostRow, searchRow, ftsResult, leaseRow, tickRow, cursorRows, pushRow] = await Promise.all([
+  const [markerRow, lastSyncRow, postsRow, maxPostRow, searchRow, ftsResult, leaseRow, tickRow, cursorRows, pushRow, pruneStateRows, timingRow] = await Promise.all([
     db.prepare("SELECT value FROM sync_state WHERE key = ?").bind(QA_MARKER_KEY).first<{ value: string }>(),
     db.prepare("SELECT value FROM sync_state WHERE key = 'last_sync_at'").first<{ value: string }>(),
     db.prepare("SELECT COUNT(*) AS n FROM posts").first<{ n: number }>(),
@@ -1036,9 +1204,26 @@ async function controlSnapshot(env: QaEnv): Promise<Response> {
     db
       .prepare("SELECT key, value FROM sync_state WHERE key IN ('notification_cursor_post_id','notification_cursor_subscription_id','notification_cursor_channel')")
       .all<{ key: string; value: string }>(),
-    db.prepare("SELECT COUNT(*) AS n FROM push_logs").first<{ n: number }>()
+    db.prepare("SELECT COUNT(*) AS n FROM push_logs").first<{ n: number }>(),
+    db
+      .prepare("SELECT key, value, updated_at FROM sync_state WHERE key IN (?, 'db_prune_active', 'db_prune_deleted_today', 'db_prune_blocked_full')")
+      .bind(DB_PRUNE_INDEX_STATE_KEY)
+      .all<{ key: string; value: string; updated_at: string }>(),
+    db.prepare("SELECT value FROM sync_state WHERE key = 'last_cron_timing'").first<{ value: string }>()
   ]);
   const cursor = new Map(cursorRows.results.map((row) => [row.key, row.value]));
+  const pruneState = new Map(pruneStateRows.results.map((row) => [row.key, row]));
+  const indexRow = pruneState.get(DB_PRUNE_INDEX_STATE_KEY);
+  const deletedRaw = pruneState.get("db_prune_deleted_today")?.value ?? "";
+  const deletedToday = Number(deletedRaw);
+  let lastCronTiming: unknown = null;
+  if (timingRow?.value) {
+    try {
+      lastCronTiming = JSON.parse(timingRow.value);
+    } catch (_error) {
+      lastCronTiming = null;
+    }
+  }
   const snapshot: ControlSnapshot = {
     round: currentRound ? currentRound.roundId : null,
     marker: parseMarker(markerRow ? markerRow.value : null),
@@ -1054,7 +1239,13 @@ async function controlSnapshot(env: QaEnv): Promise<Response> {
     },
     pushLogs: pushRow ? pushRow.n : 0,
     fts: ftsResult.results.map((row) => row.name),
-    lease: leaseRow ? leaseRow.value : null
+    lease: leaseRow ? leaseRow.value : null,
+    indexState: indexRow ? indexRow.value : null,
+    indexStateUpdatedAt: indexRow ? indexRow.updated_at : null,
+    pruneActive: pruneState.get("db_prune_active")?.value === "1",
+    deletedToday: Number.isFinite(deletedToday) && deletedToday > 0 ? Math.floor(deletedToday) : 0,
+    blockedFull: pruneState.get("db_prune_blocked_full")?.value === "1",
+    lastCronTiming
   };
   return jsonResponse(snapshot);
 }
@@ -1101,6 +1292,98 @@ async function seedRoute(url: URL, env: QaEnv): Promise<Response> {
     await seedDefault(db, mode === "default", cleanupRaw === "1", resetCursorRaw === "1");
   }
   return jsonResponse({ ok: true, mode, cleanupDue: cleanupRaw === "1", resetCursor: resetCursorRaw === "1" });
+}
+
+// Every prune-scoped sync_state key, so a window scenario starts from a known
+// day counter, cursor, active flag, and lease instead of inheriting the last
+// scenario's values.
+const PRUNE_STATE_RESET_KEYS = [
+  "db_prune_active",
+  "db_prune_day",
+  "db_prune_deleted_today",
+  "db_prune_last_at",
+  "db_prune_last_error",
+  "db_prune_blocked_full",
+  "db_prune_fts_orphans_pending",
+  "db_prune_fts_trigram_cursor",
+  "db_prune_bigram_cursor",
+  "db_prune_candidate_cursor",
+  "db_prune_lease"
+];
+
+async function seedWindowRoute(url: URL, env: QaEnv): Promise<Response> {
+  const stateRaw = url.searchParams.get("state");
+  const state = stateRaw === null || stateRaw === "" ? "2" : stateRaw;
+  if (state !== "0" && state !== "1" && state !== "2") return badRequest("state must be 0, 1, or 2");
+  const activeRaw = url.searchParams.get("active");
+  if (activeRaw !== null && activeRaw !== "" && activeRaw !== "0" && activeRaw !== "1") {
+    return badRequest("active must be 0, 1, or absent");
+  }
+  const searchRaw = url.searchParams.get("searchComplete");
+  if (searchRaw !== null && searchRaw !== "" && searchRaw !== "0" && searchRaw !== "1") {
+    return badRequest("searchComplete must be 0, 1, or absent");
+  }
+  const candidatesRaw = url.searchParams.get("candidates");
+  const candidates = candidatesRaw === null || candidatesRaw === "" ? 0 : Number(candidatesRaw);
+  if (!Number.isSafeInteger(candidates) || candidates < 0 || candidates > 200) {
+    return badRequest("candidates must be 0..200");
+  }
+  const updatedAtRaw = url.searchParams.get("updatedAt");
+  let updatedAt: string;
+  if (updatedAtRaw !== null && updatedAtRaw !== "") {
+    const parsed = new Date(updatedAtRaw);
+    if (!Number.isFinite(parsed.getTime())) return badRequest("updatedAt must be an ISO timestamp");
+    updatedAt = parsed.toISOString();
+  } else {
+    updatedAt = new Date().toISOString();
+  }
+  const dropIndex = url.searchParams.get("dropIndex") === "1";
+  const leaseHeld = url.searchParams.get("leaseHeld") === "1";
+  let leaseToken: string | null = null;
+  if (leaseHeld) {
+    leaseToken = url.searchParams.get("leaseToken") || `qa-held-lease-${Date.now()}`;
+    if (leaseToken.length > 200) return badRequest("leaseToken must be at most 200 chars");
+  }
+  const db = requireDb(env);
+  await seedEmpty(db);
+  if (candidates > 0) {
+    await seedPruneCandidates(db, candidates);
+  } else {
+    await seedDefault(db, true, false, true);
+  }
+  await db.batch(PRUNE_STATE_RESET_KEYS.map((key) => db.prepare("DELETE FROM sync_state WHERE key = ?").bind(key)));
+  const statements: D1PreparedStatement[] = [
+    syncStateUpsertStatement(db, DB_PRUNE_INDEX_STATE_KEY, state, updatedAt),
+    db
+      .prepare("UPDATE search_index_state SET complete = ?, updated_at = ? WHERE id = 1")
+      .bind(searchRaw === "0" ? 0 : 1, updatedAt)
+  ];
+  if (activeRaw === "0" || activeRaw === "1") {
+    statements.push(syncStateUpsertStatement(db, "db_prune_active", activeRaw, updatedAt));
+  }
+  await db.batch(statements);
+  if (dropIndex) await db.prepare("DROP INDEX IF EXISTS idx_read_states_post_id").run();
+  if (leaseToken !== null) {
+    let leaseUpdatedAt = updatedAt;
+    const leaseUpdatedRaw = url.searchParams.get("leaseUpdatedAt");
+    if (leaseUpdatedRaw !== null && leaseUpdatedRaw !== "") {
+      const parsed = new Date(leaseUpdatedRaw);
+      if (!Number.isFinite(parsed.getTime())) return badRequest("leaseUpdatedAt must be an ISO timestamp");
+      leaseUpdatedAt = parsed.toISOString();
+    }
+    await syncStateUpsertStatement(db, DB_PRUNE_LEASE_KEY, leaseToken, leaseUpdatedAt).run();
+  }
+  await db.prepare("DELETE FROM sync_state WHERE key = ?").bind(INLINE_TICK_KEY).run();
+  return jsonResponse({
+    ok: true,
+    state,
+    updatedAt,
+    active: activeRaw === "1",
+    searchComplete: searchRaw === "0" ? 0 : 1,
+    candidates,
+    dropIndex,
+    leaseToken
+  });
 }
 
 type NotifyScenario = "basic" | "attempts" | "matches" | "provider";
@@ -1331,8 +1614,14 @@ async function queueSendPartial(env: QaEnv): Promise<Response> {
   // failure is surfaced without pretending the whole send succeeded.
   const messages: IngestMessageV1[] = Array.from({ length: 101 }, (_value, index) => ({
     v: 1,
-    runId: "qa-partial-send",
-    items: [{ guid: `qa-partial-${index}`, chunk: ingestChunk(`qa-partial-${index}`) }]
+    kind: "rss-ingest",
+    syncRunId: "qa-partial-send",
+    source: "cron",
+    feedUrl: env.RSS_URL ?? "https://rss.nodeseek.com/",
+    firstSyncCandidate: false,
+    maxNewPosts: null,
+    items: [{ guid: `qa-partial-${index}`, chunk: ingestChunk(`qa-partial-${index}`) }],
+    enqueuedAt: new Date(0).toISOString()
   }));
   const queue = new QaQueue(100);
   const spanAttributes: SpanAttribute[] = [];
@@ -1525,6 +1814,50 @@ function windowClock(): Date {
   return now;
 }
 
+function utcDayBase(now: Date): Date {
+  const base = new Date(now.getTime());
+  base.setUTCHours(0, 0, 0, 0);
+  return base;
+}
+
+function atUtc(base: Date, hours: number, minutes: number, seconds = 0, ms = 0): string {
+  const value = new Date(base.getTime());
+  value.setUTCHours(hours, minutes, seconds, ms);
+  return value.toISOString();
+}
+
+// Builds the deterministic `ScheduledOptions.now` closure for a round. Times
+// anchor to the dispatch day so same-day seed timestamps stay valid.
+function buildClock(round: RoundParams): ClockState | null {
+  if (round.clockIso) {
+    const iso = round.clockIso;
+    return { now: () => new Date(iso), flipMidnight: () => undefined };
+  }
+  const mode = round.clockMode;
+  if (!mode) return null;
+  const base = utcDayBase(new Date());
+  const windowIso = atUtc(base, 23, 35);
+  if (mode === "window-then-midnight") {
+    const midnightIso = atUtc(base, 0, 0);
+    let midnight = false;
+    return {
+      now: () => new Date(midnight ? midnightIso : windowIso),
+      flipMidnight: () => {
+        midnight = true;
+      }
+    };
+  }
+  const fixed: Record<Exclude<ClockMode, "window-then-midnight">, string> = {
+    outside: atUtc(base, 12, 0),
+    window: windowIso,
+    "boundary-232959": atUtc(base, 23, 29, 59, 999),
+    "boundary-2330": atUtc(base, 23, 30),
+    "boundary-0000": atUtc(base, 0, 0)
+  };
+  const iso = fixed[mode];
+  return { now: () => new Date(iso), flipMidnight: () => undefined };
+}
+
 async function pruneNow(env: QaEnv): Promise<Response> {
   const db = requireDb(env);
   const spanAttributes: SpanAttribute[] = [];
@@ -1597,6 +1930,9 @@ async function handleControl(request: Request, env: QaEnv, url: URL): Promise<Re
       case "/__qa/seed":
         if (request.method !== "GET") return methodNotAllowed();
         return await seedRoute(url, env);
+      case "/__qa/seed-window":
+        if (request.method !== "GET") return methodNotAllowed();
+        return await seedWindowRoute(url, env);
       case "/__qa/seed-notify":
         if (request.method !== "GET") return methodNotAllowed();
         return await seedNotifyRoute(url, env);
@@ -1675,9 +2011,20 @@ export default {
     const counter: DrawCounter = { calls: 0 };
     const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
     const version = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
+    const clock = buildClock(round);
 
-    const useProxy = round.logD1 || round.fail !== undefined || env.QA_D1_LOG === "1";
-    const recorder = useProxy ? new QaD1Recorder(round.fail) : null;
+    const useProxy =
+      round.logD1 ||
+      round.fail !== undefined ||
+      env.QA_D1_LOG === "1" ||
+      round.fakeSizeBytes !== undefined ||
+      round.clockMode === "window-then-midnight";
+    const recorder = useProxy
+      ? new QaD1Recorder(round.fail, {
+          ...(round.fakeSizeBytes === undefined ? {} : { fakeSizeBytes: round.fakeSizeBytes }),
+          ...(clock === null ? {} : { onPruneDeleteBatch: () => clock.flipMidnight() })
+        })
+      : null;
     const baseDb = requireDb(env);
     const queue = round.queueRound ? new QaQueue() : null;
     let roundEnv: Env = recorder ? { ...env, DB: new QaDb(baseDb, recorder) } : env;
@@ -1704,7 +2051,13 @@ export default {
     } else if (!round.off && round.cut) {
       draw = version ? createForcedDraw(round.cut, version, counter) : createProbeDraw(counter);
     }
-    const options: ScheduledOptions | undefined = draw ? { drawCutBytes: draw } : undefined;
+    const options: ScheduledOptions | undefined =
+      draw || clock
+        ? {
+            ...(draw === undefined ? {} : { drawCutBytes: draw }),
+            ...(clock === null ? {} : { now: () => clock.now() })
+          }
+        : undefined;
 
     let handlerError: Error | null = null;
     let drain: DrainResult;

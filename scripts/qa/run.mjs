@@ -57,6 +57,21 @@ function canonical(value) {
   return JSON.stringify(normalise(value));
 }
 
+// JSON cannot carry Date/NaN/undefined, so fixtures encode them with sentinels:
+// { "$date": "<iso>" }, { "$nan": true }, { "$undefined": true }.
+function materialize(value) {
+  if (Array.isArray(value)) return value.map(materialize);
+  if (value !== null && typeof value === "object") {
+    if (typeof value.$date === "string") return new Date(value.$date);
+    if (value.$nan === true) return NaN;
+    if (value.$undefined === true) return undefined;
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = materialize(value[key]);
+    return out;
+  }
+  return value;
+}
+
 function resolveModulePath(moduleName, fixtureFile) {
   if (
     typeof moduleName !== "string" ||
@@ -69,11 +84,16 @@ function resolveModulePath(moduleName, fixtureFile) {
   return path.join(buildDir, `${moduleName}.js`);
 }
 
-const totals = { passed: 0, failed: 0 };
+const totals = { passed: 0, failed: 0, skipped: 0 };
 
 function reportPass(label, caseName) {
   totals.passed += 1;
   console.log(`PASS ${label} :: ${caseName}`);
+}
+
+function reportSkip(label, caseName, reason) {
+  totals.skipped += 1;
+  console.log(`SKIP ${label} :: ${caseName}${reason ? ` (${reason})` : ""}`);
 }
 
 function reportFail(label, caseName, expected, actualDetail) {
@@ -86,7 +106,7 @@ function reportFail(label, caseName, expected, actualDetail) {
 function runCase(label, target, testCase, index) {
   const caseName =
     typeof testCase.name === "string" && testCase.name.trim() ? testCase.name : `case ${index + 1}`;
-  const args = Array.isArray(testCase.args) ? testCase.args : [];
+  const args = Array.isArray(testCase.args) ? testCase.args.map(materialize) : [];
   const expected = canonical(testCase.expect);
 
   let actual;
@@ -133,13 +153,21 @@ function runFixtureFile(fixtureFile) {
       `${path.basename(fixtureFile)}: 无法加载 ${modulePath}（${error instanceof Error ? error.message : String(error)}）`
     );
   }
-  const target = mod[fixture.export];
-  if (typeof target !== "function") {
-    throw new Error(`${path.basename(fixtureFile)}: ${fixture.module}.${fixture.export} 不是可调用导出`);
-  }
-
   for (let index = 0; index < fixture.cases.length; index += 1) {
-    runCase(label, target, fixture.cases[index], index);
+    const testCase = fixture.cases[index];
+    const exportName =
+      typeof testCase.export === "string" && testCase.export.trim() ? testCase.export : fixture.export;
+    const target = mod[exportName];
+    if (typeof target !== "function") {
+      if (testCase.pending === true) {
+        const caseName =
+          typeof testCase.name === "string" && testCase.name.trim() ? testCase.name : `case ${index + 1}`;
+        reportSkip(label, caseName, `${fixture.module}.${exportName} 尚未实现`);
+        continue;
+      }
+      throw new Error(`${path.basename(fixtureFile)}: ${fixture.module}.${exportName} 不是可调用导出`);
+    }
+    runCase(label, target, testCase, index);
   }
 }
 
@@ -157,8 +185,8 @@ function main() {
     }
   }
 
-  const total = totals.passed + totals.failed;
-  console.log(`\n汇总：${total} 个用例，通过 ${totals.passed}，失败 ${totals.failed}`);
+  const total = totals.passed + totals.failed + totals.skipped;
+  console.log(`\n汇总：${total} 个用例，通过 ${totals.passed}，失败 ${totals.failed}，跳过 ${totals.skipped}`);
   process.exit(totals.failed === 0 ? 0 : 1);
 }
 

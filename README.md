@@ -243,6 +243,7 @@ Cloudflare 免费版 D1 每个数据库上限 500MB；管理员可在后台打�
 - 满库保护与计数：`read_states` 删除失败不会阻止 `posts` 删除（日写配额错误除外）；`blocked_full=1` 不再暂停容量裁剪，库仍达到触发阈值时窗口内下一分钟继续重试初始化、候选查询与删除（保留上次错误作为基础诊断），该标记只作为诊断与 FTS 孤儿清理的闸门，降到阈值以下才清除；只有当 100 行单语句 `posts` 删除因 `Exceeded maximum DB size` 失败时才进入 1 行降级；非容量错误视为未知并保留配额预留、结束本轮（不降级）。降级时同一轮对同批前 10 个 ID 逐条重试（每个 ID 最多删 `read_states` 与 `posts` 两条语句），确认删除计入计数、确认未删及未尝试退款、缺失或非数字 `changes` 视为未确认并保留预留，随后立即结束本轮并设置 `blocked_full=1`；数字 `changes` 缺失或非容量异常视为未知，保留配额预留并结束本轮；状态键初始化失败时本轮零删除。
 - 计数：只按实际删除的 `posts` 行数结算；`"1100.0"` 会规范为 `"1100"` 并视为当天已用，不按帖子总数差值退款。
 - 单次 cron：状态 `"2"` 先完成 RSS 同步、订阅和保留清理，再按窗口、索引、容量、日额度裁剪；正常循环最多 5 批、500 条帖子；状态键初始化失败时本轮零删除。失败只记录到 `sync_state.db_prune_last_error`，不会阻断同步；00:00Z 后不再启动新批次。
+- 租约：只有状态 `"2"` 在 UTC 23:30–00:00 窗口内真正裁剪时才获取清理租约；窗口外同步、通知和搜索回填都不会获取或刷新该租约；接近容量上限时的 5 帖限流仍每轮单独探测一次库大小。
 - 帖子删除只由容量裁剪执行；不设年龄清理。
 - 搜索回填：`SEARCH_BACKFILL_BATCH=20`，只回填历史索引，不限制新帖；每分钟最多 20 条。`search_index_state.complete=1` 后不再单独执行，回填只作为首次构建与写入失败后的修复路径。
 - 诊断：`/api/debug/status`（管理员 token）的 `storage` 字段包含 `indexState`、`indexStateRaw`、`indexStateInvalid`、`indexDay`、`dailyCap`、`sizeBytes`、`limitBytes`、`targetBytes`、`active`、`deletedToday`、`lastPruneAt`、`lastPruneError`、`paidPlan`、`maxCapacityBytes`、`fivePostThresholdBytes`、`blockedFull`，并在 `timings` 中记录 `storageMs`。

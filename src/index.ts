@@ -2,11 +2,14 @@ import { accountInfo, currentUser, login, logout, newTelegramBindCode, register,
 import { cleanupOldData } from "./cleanup";
 import { runMaintenanceCron } from "./cron-maintenance";
 import { runNotificationCron } from "./cron-notify";
+import { readMergedPreflight } from "./cron-preflight";
+import type { CronPreflight } from "./cron-preflight";
+import { PREFLIGHT_QUERY_CEILING, estimatePrefixQueries } from "./cron-prefix";
 import { resolveCronRole } from "./cron-role";
 import { all, json, readJson } from "./db";
-import { DailyWriteQuotaExhaustedError, DB_PRUNE_BACKGROUND_QUERY_RESERVE, DB_PRUNE_CLAIM_QUERY_RESERVE, DB_PRUNE_DAILY_CAP, DB_PRUNE_PRUNE_QUERY_RESERVE, D1_FIVE_POST_MARGIN_MB, D1_FREE_MAX_CAPACITY_MB, D1_PAID_MAX_CAPACITY_MB, acquirePruneLease, buildAndVerifyReadStatesIndex, canClaimIndexBuild, claimIndexBuild, cleanupFtsOrphans, decodeIndexSnapshot, decideMaxNewPosts, isDailyWriteQuotaError, isPruneWindow, pruneOldPostsBySize, pruneThresholds, readCronState, readDatabaseSizeBytes, readIndexState, readIndexStateAfterLease, readPruneSettings, recoverIndexState, refreshPruneLease, releasePruneLease, runIsolated, isIndexDay, planBackgroundTasks, claimAbortsNormalWork, indexStateChanged } from "./prune";
+import { DailyWriteQuotaExhaustedError, DB_PRUNE_BACKGROUND_QUERY_RESERVE, DB_PRUNE_CLAIM_QUERY_RESERVE, DB_PRUNE_DAILY_CAP, DB_PRUNE_DEFAULT_LIMIT_MB, DB_PRUNE_PRUNE_QUERY_RESERVE, D1_FIVE_POST_MARGIN_MB, D1_FREE_MAX_CAPACITY_MB, D1_PAID_MAX_CAPACITY_MB, acquirePruneLease, buildAndVerifyReadStatesIndex, canClaimIndexBuild, claimIndexBuild, cleanupFtsOrphans, decodeIndexSnapshot, decideMaxNewPosts, isDailyWriteQuotaError, isPruneWindow, planWindowedBackgroundTasks, pruneOldPostsBySize, pruneThresholds, readCronState, readDatabaseSizeBytes, readPostPruneBackgroundState, readPruneSettings, recoverIndexState, refreshPruneLease, releasePruneLease, runIsolated, isIndexDay, claimAbortsNormalWork } from "./prune";
 import { D1_QUERY_LIMIT, DB_PRUNE_FINAL_QUERY_RESERVE, budgetRemaining, consumeQuery, createQueryBudget, markDailyWriteQuotaExhausted } from "./query-budget";
-import type { CronStateSnapshot, IndexStateSnapshot, PruneRunResult } from "./prune";
+import type { CronStateSnapshot, PruneRunResult } from "./prune";
 import { queryPosts } from "./posts";
 import { renderHome } from "./render";
 import { createRunContext, emitRunLog, emitRunMeasureLog, noteFirstInIsolate, shouldRecordCronTiming } from "./observability";
@@ -57,42 +60,10 @@ function isQuotaStop(error: unknown): boolean {
   return error instanceof DailyWriteQuotaExhaustedError || isDailyWriteQuotaError(error);
 }
 
-// Prefix accounting for the one explicit QueryBudget. The fixed six are the
-// index-state/lease reads, the merged prune settings read, and the pre-sync
-// size probe; inline mode adds the one per-minute sync claim, and sync adds the
-// first_sync_done read + sync_state write batch, one GUID chunk per 100 feed
-// GUIDs, the insert batch, one merged inline FTS index batch, and an
-// index-failure diagnostic pair. Notification dispatch consumes
-// this same budget itself, so only the first-sync cursor bootstrap (max(id) +
-// one cursor upsert batch) is charged here as a fixed ceiling. Cleanup (8) and
-// recordCronTiming (1) run after creation but before the first gate; the lease
-// can be refreshed twice outside the budget (before claim, then before prune).
-// Numbers are ceilings: overestimating only makes a phase wait one more minute.
-const PRE_BUDGET_QUERY_CEILING = 6;
-const SYNC_STATE_QUERY_CEILING = 2;
-// syncRss stops attempting inline indexing after the first failure and emits
-// exactly one record+retry-pending diagnostic pair, so this is a true bound.
-const SEARCH_INDEX_FAILURE_QUERY_CEILING = 2;
-const FIRST_SYNC_CURSOR_QUERY_CEILING = 2;
-// 1 last_cleanup_at read + 1 batched settings read + 5 retention deletes +
-// 1 final sync_state batch.
-const CLEANUP_QUERY_CEILING = 8;
-const LEASE_REFRESH_QUERY_CEILING = 2;
-const CRON_TIMING_QUERY_CEILING = 1;
-
-// A failed sync may have completed most insert/index work before throwing, and
-// its result carries zeroed timings, so charge the full one-window ceiling:
-// 1 first_sync read + ≤1 GUID dedupe + 1 insert batch + 1 merged inline FTS
-// batch + ≤2 index-failure diagnostics + 1 sync_state success batch +
-// 1 RSS failure attempt log + 1 failure state batch ≈ 10. 30 keeps margin.
-const SYNC_FAILURE_QUERY_CEILING = 30;
-
-// Queue mode keeps all insert/index work out of this invocation: 1 first-sync
-// read (done + snapshot + window start), ≤1 feed GUID existence query, ≤1
-// snapshot/window-start batch or ≤1 window-start repair, ≤1 first-sync
-// completion batch, ≤1 first-sync incomplete diagnostic, 1 success state batch,
-// and one attempt log per failed fetch strategy → ≈9. 10 keeps margin.
-const QUEUE_SYNC_QUERY_CEILING = 10;
+// Prefix accounting constants and the pure estimator live in ./cron-prefix,
+// where the merged preflight is charged as one query (three on the separate-read
+// fallback). Numbers are ceilings: overestimating only makes a phase wait one
+// more minute.
 
 interface CronMeasureInput {
   cron: string;
@@ -106,6 +77,12 @@ interface CronMeasureInput {
   cleanupRan: boolean;
   indexState: string;
   pruneCalled: boolean;
+  windowOpen: boolean;
+  pruneAttempted: boolean;
+  pruneWindowSkipped: boolean;
+  pruneSkipReason: string;
+  pruneLeaseMs: number;
+  mergedPreflightMs: number;
   backfillCalled: boolean;
 }
 
@@ -130,30 +107,14 @@ function cronMeasureFields(metrics: D1Metrics, input: CronMeasureInput): Record<
     cleanupDue: input.cleanupRan,
     indexState: input.indexState,
     pruneCalled: input.pruneCalled,
+    windowOpen: input.windowOpen,
+    pruneAttempted: input.pruneAttempted,
+    pruneWindowSkipped: input.pruneWindowSkipped,
+    pruneSkipReason: input.pruneSkipReason,
+    pruneLeaseMs: input.pruneLeaseMs,
+    mergedPreflightMs: input.mergedPreflightMs,
     backfillCalled: input.backfillCalled
   };
-}
-
-function estimatePrefixQueries(result: Awaited<ReturnType<typeof safeSyncRss>>, ingestMode: "inline" | "queue"): number {
-  if (ingestMode === "queue") {
-    return PRE_BUDGET_QUERY_CEILING + QUEUE_SYNC_QUERY_CEILING + (result.ok ? 0 : 2) + CLEANUP_QUERY_CEILING + LEASE_REFRESH_QUERY_CEILING + CRON_TIMING_QUERY_CEILING;
-  }
-  // The inline per-minute sync claim runs before the sync body and is one D1 call.
-  const preBudget = PRE_BUDGET_QUERY_CEILING + 1;
-  if (!result.ok) return preBudget + SYNC_FAILURE_QUERY_CEILING;
-  const feedCount = result.timings?.parseItemCount ?? 0;
-  const newCount = result.timings?.insertNewCount ?? result.inserted;
-  const indexFailures = result.timings?.indexFailureCount ?? 0;
-  return preBudget
-    + SYNC_STATE_QUERY_CEILING
-    + Math.ceil(feedCount / 100)
-    + 1
-    + (newCount > 0 ? 1 : 0)
-    + (indexFailures > 0 ? SEARCH_INDEX_FAILURE_QUERY_CEILING : 0)
-    + (result.firstSync ? FIRST_SYNC_CURSOR_QUERY_CEILING : 0)
-    + CLEANUP_QUERY_CEILING
-    + LEASE_REFRESH_QUERY_CEILING
-    + CRON_TIMING_QUERY_CEILING;
 }
 
 async function listHighlights(env: Env, user: User): Promise<Response> {
@@ -530,11 +491,14 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
 
 export interface ScheduledOptions {
   drawCutBytes?: (length: number) => Uint8Array | readonly number[];
+  // Deterministic clock seam for the prune window and lease lifecycle; the
+  // platform passes no options, so production always uses the real clock.
+  now?: () => Date;
 }
 
 // Owns the single stage-bitmap flush. The delayed path sets `deferred` so the
 // outer handler does not flush while the waitUntil chain is still running; the
-// chain flushes after the lease release settles. `flush` is idempotent.
+// chain flushes when it settles. `flush` is idempotent.
 export interface ScheduledStageFinalizer {
   deferred: boolean;
   flush(): void;
@@ -548,9 +512,8 @@ function activeSpanOf(ctx: ExecutionContext): Span | undefined {
 // The v3 experiment records the generation tag and the three fixed stage
 // attributes on every inline/queue invocation it observes; v1/v2/off take the
 // unchanged path (no span access here). The stage bitmap is flushed exactly
-// once: after an early return, or after the background chain and its lease
-// release settle (the waitUntil path marks release_delayed/release_failed
-// there), so a cut early-return still emits it and delayed stages are kept.
+// once: after an early return, or after the background chain settles, so a cut
+// early-return still emits it and delayed stages are kept.
 export async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext, options?: ScheduledOptions): Promise<void> {
   const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
   const version = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
@@ -583,6 +546,7 @@ export async function runScheduled(event: ScheduledEvent, env: Env, ctx: Executi
 async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: ExecutionContext, options: ScheduledOptions | undefined, invocationSpan: Span | undefined, abcdStage: AbcdStageFn | undefined, finalizer: ScheduledStageFinalizer): Promise<void> {
     const role = resolveCronRole(event.cron);
     const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
+    const clock = options?.now ?? (() => new Date());
     const abcdVersion = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
     const abcdActive = abcdVersion !== undefined;
     let abcdCut: AbcdCut | AbcdCutV3 | undefined;
@@ -684,36 +648,95 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       if (abcdCut !== undefined && abcdVersion !== undefined) annotateAbcdPath(abcdSpan, path, abcdExperimentTag(abcdVersion));
     };
 
-    let context: CronStateSnapshot;
+    const startedAt = Date.now();
+    const preflightStartedAt = Date.now();
+    let preflight: CronPreflight;
+    // The merged batch is one D1 query; the separate-read fallback is three, and
+    // the prefix estimate is corrected by the difference below.
+    let preflightQueryCount = 1;
+    let settingsOk = true;
     abcdStage?.("state_read");
     if (ingestMode === "queue") abcdStage?.("shared_state");
     try {
-      context = await withPhase(metrics, "state", () => readCronState(env));
+      preflight = await withPhase(metrics, "state", () => readMergedPreflight(env));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (isQuotaStop(error)) {
         abcdStage?.("quota_blocked");
-        console.error("d1_daily_write_quota_exhausted", "initial_state", message);
-      } else {
-        console.error("readCronState failed; skipping scheduled work", message);
+        console.error("d1_daily_write_quota_exhausted", "merged_preflight", message);
+        abcdPath("failed");
+        emitRunLog(run, "failed", "read_cron_state");
+        return;
       }
-      abcdPath("failed");
-      emitRunLog(run, "failed", "read_cron_state");
-      return;
+      console.error("merged preflight failed; falling back to separate reads", message);
+      let state: CronStateSnapshot;
+      try {
+        state = await withPhase(metrics, "state", () => readCronState(env));
+      } catch (fallbackError) {
+        const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+        if (isQuotaStop(fallbackError)) {
+          abcdStage?.("quota_blocked");
+          console.error("d1_daily_write_quota_exhausted", "initial_state", fallbackMessage);
+        } else {
+          console.error("readCronState failed; skipping scheduled work", fallbackMessage);
+        }
+        abcdPath("failed");
+        emitRunLog(run, "failed", "read_cron_state");
+        return;
+      }
+      // Settings and size keep their independent failure semantics: a settings
+      // failure only disables prune, while a size failure leaves the feed uncapped.
+      let settings: CronPreflight["settings"];
+      try {
+        settings = await withPhase(metrics, "settings", () => readPruneSettings(env));
+      } catch (settingsError) {
+        if (isQuotaStop(settingsError)) {
+          abcdStage?.("quota_blocked");
+          console.error("prune settings read hit D1 daily write quota; ending invocation", settingsError instanceof Error ? settingsError.message : String(settingsError));
+          abcdPath("failed");
+          emitRunLog(run, "failed", "settings_quota");
+          return;
+        }
+        settingsOk = false;
+        settings = { paidPlan: false, limitMb: DB_PRUNE_DEFAULT_LIMIT_MB };
+        const settingsMessage = (settingsError instanceof Error ? settingsError.message : String(settingsError)).slice(0, 200);
+        console.error("prune_settings_read_failed", JSON.stringify({ key: "prune_settings", message: settingsMessage }));
+      }
+      let sizeBytes: number | null = null;
+      try {
+        sizeBytes = await withPhase(metrics, "size", () => readDatabaseSizeBytes(env));
+      } catch (sizeError) {
+        if (isQuotaStop(sizeError)) {
+          abcdStage?.("quota_blocked");
+          console.error("readDatabaseSizeBytes hit D1 daily write quota; ending invocation", sizeError instanceof Error ? sizeError.message : String(sizeError));
+          abcdPath("failed");
+          emitRunLog(run, "failed", "size_probe_quota");
+          return;
+        }
+        console.error("readDatabaseSizeBytes before sync failed", sizeError instanceof Error ? sizeError.message : String(sizeError));
+      }
+      preflightQueryCount = 3;
+      preflight = {
+        indexState: state.indexState,
+        pruneActive: state.pruneActive,
+        blockedFull: state.blockedFull,
+        ftsOrphansPending: state.ftsOrphansPending,
+        searchComplete: state.searchComplete,
+        firstSyncDone: state.firstSyncDone,
+        settings,
+        sizeBytes
+      };
     }
-    let indexState = context.indexState;
-    let searchComplete = context.searchComplete;
-    if (indexState.invalid) {
-      console.error("Invalid db_prune_index_state value; keeping it and disabling index/prune", indexState.raw);
+    const mergedPreflightMs = Date.now() - preflightStartedAt;
+    if (preflight.indexState.invalid) {
+      console.error("Invalid db_prune_index_state value; keeping it and disabling index/prune", preflight.indexState.raw);
     }
-    // State-1 recovery may run in an overlapping invocation, but only the
-    // observed updated_at can prove the holder is gone. Recovery itself never
-    // starts normal work: this invocation ends unconditionally after one
-    // recovery attempt, whatever state (or error) it produces.
-    if (!indexState.invalid && indexState.value === "1") {
+    // State 1 is a global pause: recover/verify once and end this invocation
+    // whatever the outcome. No lease, no sync, no cleanup.
+    if (!preflight.indexState.invalid && preflight.indexState.value === "1") {
       abcdStage?.("state_recovery");
       try {
-        await withPhase(metrics, "state", () => recoverIndexState(env, indexState));
+        await withPhase(metrics, "state", () => recoverIndexState(env, preflight.indexState, clock()));
       } catch (error) {
         console.error("recoverIndexState failed; ending invocation", error instanceof Error ? error.message : String(error));
       }
@@ -722,81 +745,25 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       return;
     }
 
-    // The merged prune-settings read, size probe, and readCronState are the
-    // complete pre-lease prefix; they run exactly once per invocation.
-    const startedAt = Date.now();
-    let settingsOk = true;
-    let paidKnown = false;
-    let paidPlan = false;
-    let limitMb = 0;
-    abcdStage?.("settings_read");
-    try {
-      const pruneSettings = await withPhase(metrics, "settings", () => readPruneSettings(env));
-      paidPlan = pruneSettings.paidPlan;
-      limitMb = pruneSettings.limitMb;
-      paidKnown = true;
-    } catch (error) {
-      if (isQuotaStop(error)) {
-        abcdStage?.("quota_blocked");
-        console.error("prune settings read hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
-        abcdPath("failed");
-        emitRunLog(run, "failed", "settings_quota");
-        return;
-      }
-      settingsOk = false;
-      const message = (error instanceof Error ? error.message : String(error)).slice(0, 200);
-      console.error("prune_settings_read_failed", JSON.stringify({ key: "prune_settings", message }));
-    }
-
-    let sizeProbe: number | null = null;
-    abcdStage?.("size_probe");
-    try {
-      sizeProbe = await withPhase(metrics, "size", () => readDatabaseSizeBytes(env));
-    } catch (error) {
-      if (isQuotaStop(error)) {
-        abcdStage?.("quota_blocked");
-        console.error("readDatabaseSizeBytes hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
-        abcdPath("failed");
-        emitRunLog(run, "failed", "size_probe_quota");
-        return;
-      }
-      console.error("readDatabaseSizeBytes before sync failed", error instanceof Error ? error.message : String(error));
-    }
-    const maxNewPosts = decideMaxNewPosts({ sizeBytes: sizeProbe, paid: paidKnown ? paidPlan : null });
+    const paidPlan = preflight.settings.paidPlan;
+    const limitMb = preflight.settings.limitMb;
+    const maxNewPosts = decideMaxNewPosts({ sizeBytes: preflight.sizeBytes, paid: settingsOk ? paidPlan : null });
     abcdStage?.("cap_decision");
     if (abcdCut === "B_state_prelease") {
       abcdPath("B_state_prelease");
       return;
     }
 
-    let leaseToken: string | null = null;
-    abcdStage?.("lease_acquire");
-    if (ingestMode === "queue") abcdStage?.("shared_lease");
-    try {
-      leaseToken = await withPhase(metrics, "lease", () => acquirePruneLease(env));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (isQuotaStop(error)) {
-        abcdStage?.("quota_blocked");
-        console.error("d1_daily_write_quota_exhausted", "acquire_lease", message);
-      } else {
-        console.error("acquirePruneLease failed; skipping normal cron work", message);
-      }
-      abcdPath("failed");
-      emitRunLog(run, "failed", "acquire_lease");
-      return;
-    }
-    if (!leaseToken) {
-      abcdStage?.("lease_contended");
-      console.warn("prune lease is held by another invocation; skipping RSS, claim, and prune");
-      emitRunLog(run, "skipped", "lease_held");
-      return;
-    }
-    const token = leaseToken;
-    // Lease release stays the last plain call and never consumes the budget.
-    const releaseLease = async (): Promise<boolean> => {
-      return withPhase(metrics, "lease", () => releasePruneLease(env, token));
-    };
+    // Prune-window diagnostics. Defaults cover early-return paths that never
+    // reach the state-2 branch (the MEASURE_CRON line may still read them);
+    // the main flow assigns the real values below.
+    let windowOpen = false;
+    let pruneWindowSkipped = false;
+    let pruneAttempted = false;
+    let leaseContended = false;
+    let pruneLeaseMs = 0;
+    let pruneSkipReason = "";
+
     const measureInput = (): CronMeasureInput => ({
       cron: event.cron,
       cronRole: role,
@@ -807,12 +774,18 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       indexFailureCount: measureSummary.indexFailureCount,
       notificationAttempts: measureSummary.notificationAttempts,
       cleanupRan,
-      indexState: indexState.value,
+      indexState: preflight.indexState.value,
       pruneCalled,
+      windowOpen,
+      pruneAttempted,
+      pruneWindowSkipped,
+      pruneSkipReason,
+      pruneLeaseMs,
+      mergedPreflightMs,
       backfillCalled
     });
-    // Deliberately emitted only after the background waitUntil chain and the
-    // lease release settle, so d1Calls/d1PhaseCounts include background work.
+    // Emitted only after the background waitUntil chain settles, so
+    // d1Calls/d1PhaseCounts include background work.
     const emitMeasure = (): void => {
       if (!measure || !metrics) return;
       emitRunMeasureLog(run, cronMeasureFields(metrics, measureInput()));
@@ -820,35 +793,12 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
     let backgroundChain: Promise<void> | null = null;
 
     try {
+      // The v2 B cut named the old lease-acquisition point; with no pre-sync
+      // lease it is preserved as the same prefix-return location.
       if (abcdCut === "B_lease_acquire") {
         abcdPath("B_lease_acquire");
         return;
       }
-      let stateAfterLease: { indexState: IndexStateSnapshot; searchComplete: number; firstSyncDone: boolean };
-      abcdStage?.("postlease_snapshot");
-      try {
-        stateAfterLease = await withPhase(metrics, "state", () => readIndexStateAfterLease(env));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (isQuotaStop(error)) {
-          abcdStage?.("quota_blocked");
-          console.error("d1_daily_write_quota_exhausted", "state_after_lease", message);
-        } else {
-          console.error("readIndexStateAfterLease after lease failed; aborting", message);
-        }
-        abcdPath("failed");
-        emitRunLog(run, "failed", "read_index_state");
-        return;
-      }
-      if (indexStateChanged(stateAfterLease.indexState, indexState)) {
-        abcdStage?.("snapshot_changed");
-        console.warn("db_prune_index_state changed after lease acquisition; aborting normal work");
-        emitRunLog(run, "skipped", "index_state_changed");
-        return;
-      }
-      indexState = stateAfterLease.indexState;
-      searchComplete = stateAfterLease.searchComplete;
-
       if (abcdCut === "B") {
         abcdPath("B");
         return;
@@ -859,8 +809,8 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
         ? await enqueueRss(env, { ...(maxNewPosts === undefined ? {} : { maxNewPosts }), ...(abcdStage === undefined ? {} : { stage: abcdStage }) })
         : await withPhase(metrics, "sync", () => safeSyncRss(env, {
           maxNewPosts,
-          searchComplete,
-          firstSyncDone: stateAfterLease.firstSyncDone,
+          searchComplete: preflight.searchComplete,
+          firstSyncDone: preflight.firstSyncDone,
           abcdCut: isAbcdC2SideCut(abcdCut) ? abcdCut : undefined,
           skipSearchIndex: abcdCut === "D_no_fts",
           ...(abcdStage === undefined ? {} : { stage: abcdStage })
@@ -894,9 +844,9 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       }
 
       abcdStage?.("prefix_budget");
-      const estimatedPrefix = estimatePrefixQueries(result, ingestMode);
+      const estimatedPrefix = estimatePrefixQueries(result, ingestMode) - PREFLIGHT_QUERY_CEILING + preflightQueryCount;
       // An over-cap prefix must never be followed by a post-budget phase: the
-      // remaining work (cleanup/timing/release) is already inside the prefix.
+      // remaining work (cleanup/timing) is already inside the prefix.
       const prefixOverCap = estimatedPrefix > D1_QUERY_LIMIT - DB_PRUNE_FINAL_QUERY_RESERVE;
       if (prefixOverCap) {
         console.error("prefix_over_platform_cap", JSON.stringify({ prefix: estimatedPrefix, cap: D1_QUERY_LIMIT - DB_PRUNE_FINAL_QUERY_RESERVE }));
@@ -931,62 +881,36 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
         }
       }
 
-      let leaseHeld = false;
-      if (!prefixOverCap) {
-        abcdStage?.("refresh_before_claim");
-        try {
-          leaseHeld = await withPhase(metrics, "lease", () => refreshPruneLease(env, token));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (isQuotaStop(error)) {
-            console.error("d1_daily_write_quota_exhausted", "refresh_lease", message);
-          } else {
-            console.error("refreshPruneLease failed; skipping maintenance", message);
-          }
-          emitRunLog(run, "failed", "refresh_lease");
-          return;
-        }
-        if (!leaseHeld) {
-          console.warn("prune lease lost before maintenance; skipping claim and prune");
-          emitRunLog(run, "skipped", "lease_lost");
-          return;
-        }
-      }
-
       let maintenanceInvocation = false;
-      if (!prefixOverCap && settingsOk && !indexState.invalid && indexState.value === "0" && canClaimIndexBuild(indexState)) {
-        if (!result.ok || !notificationsOk) {
-          console.warn("sync or notifications did not complete; staying in db_prune_index_state 0");
-        } else if (budgetRemaining(budget) < DB_PRUNE_CLAIM_QUERY_RESERVE) {
-          console.warn("query headroom insufficient for claim+DDL+verify+failure cleanup; staying 0", JSON.stringify({ remaining: budgetRemaining(budget) }));
-        } else {
-          try {
-            abcdStage?.("state_reread");
-            const fresh = await withPhase(metrics, "state", () => readIndexState(env, budget));
-            if (!fresh.invalid && fresh.value === "0" && canClaimIndexBuild(fresh)) {
-              abcdStage?.("claim");
-              const claim = await withPhase(metrics, "state", () => claimIndexBuild(env, fresh.updatedAt, budget));
-              if (claimAbortsNormalWork(claim.status) || (claim.status === "claimed" && !claim.token)) {
-                // The claim may have committed 0 -> 1 but the response was
-                // lost; let the next invocation recover from the main database.
-                console.warn("index claim outcome is unknown; ending normal scheduling for main-DB recovery");
-                emitRunLog(run, "skipped", "index_claim_unknown");
-                return;
-              }
-              if (claim.status === "claimed" && claim.token) {
-                maintenanceInvocation = true;
-                const claimToken = claim.token;
-                await withPhase(metrics, "state", () => buildAndVerifyReadStatesIndex(env, claimToken, budget, undefined, abcdStage));
-              }
-            }
-          } catch (error) {
-            if (isQuotaStop(error)) {
-              console.error("index build admission hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
-              emitRunLog(run, "failed", "index_build_quota");
-              return;
-            }
-            console.error("index build admission failed; staying 0", error instanceof Error ? error.message : String(error));
+      if (settingsOk
+        && !preflight.indexState.invalid
+        && preflight.indexState.value === "0"
+        && canClaimIndexBuild(preflight.indexState, clock())
+        && result.ok
+        && notificationsOk
+        && budgetRemaining(budget) >= DB_PRUNE_CLAIM_QUERY_RESERVE) {
+        try {
+          abcdStage?.("claim");
+          const claim = await withPhase(metrics, "state", () => claimIndexBuild(env, preflight.indexState.updatedAt, budget));
+          if (claimAbortsNormalWork(claim.status) || (claim.status === "claimed" && !claim.token)) {
+            // The claim may have committed 0 -> 1 but the response was lost;
+            // let the next invocation recover from the main database.
+            console.warn("index claim outcome is unknown; ending normal scheduling for main-DB recovery");
+            emitRunLog(run, "skipped", "index_claim_unknown");
+            return;
           }
+          if (claim.status === "claimed" && claim.token) {
+            maintenanceInvocation = true;
+            const claimToken = claim.token;
+            await withPhase(metrics, "state", () => buildAndVerifyReadStatesIndex(env, claimToken, budget, clock(), abcdStage));
+          }
+        } catch (error) {
+          if (isQuotaStop(error)) {
+            console.error("index build admission hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
+            emitRunLog(run, "failed", "index_build_quota");
+            return;
+          }
+          console.error("index build admission failed; staying 0", error instanceof Error ? error.message : String(error));
         }
       }
       if (maintenanceInvocation) {
@@ -1012,6 +936,8 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       }
       cleanupOldDataMs = Date.now() - cleanupStartedAt;
 
+      // Sampled before the timing write so the pre-prune snapshot can carry it.
+      windowOpen = isPruneWindow(clock());
       const forceTiming = !result.ok || !notificationsOk;
       abcdStage?.("timing_decision");
       const timingChosen = shouldRecordCronTiming(forceTiming, Math.random());
@@ -1030,6 +956,8 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
                 processSubscriptionsMs: notificationTimings.totalMs,
                 cleanupOldDataMs,
                 totalMs: Date.now() - startedAt,
+                mergedPreflightMs,
+                windowOpen,
                 notifications: {
                   attempts: notificationTimings.attempts,
                   matches: notificationTimings.matches,
@@ -1065,43 +993,63 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
         }
       }
 
-      const pruneWindowOpen = !prefixOverCap && settingsOk && !indexState.invalid && indexState.value === "2" && isPruneWindow();
+      const state2 = !preflight.indexState.invalid && preflight.indexState.value === "2";
+      pruneWindowSkipped = !prefixOverCap && settingsOk && state2 && !windowOpen;
+      const pruneAdmitted = !prefixOverCap && settingsOk && state2 && windowOpen && budgetRemaining(budget) >= DB_PRUNE_PRUNE_QUERY_RESERVE + 1;
       abcdStage?.("prune_admit");
       let prune: PruneRunResult | null = null;
-      if (pruneWindowOpen) {
-        let stillHeld = false;
-        abcdStage?.("refresh_before_prune");
+      if (pruneAdmitted) {
+        const pruneLeaseStartedAt = Date.now();
         try {
-          stillHeld = await withPhase(metrics, "lease", () => refreshPruneLease(env, token));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (isQuotaStop(error)) {
-            console.error("d1_daily_write_quota_exhausted", "refresh_lease_before_prune", message);
+          consumeQuery(budget);
+          abcdStage?.("lease_acquire");
+          const token = await withPhase(metrics, "lease", () => acquirePruneLease(env, clock()));
+          if (!token) {
+            leaseContended = true;
+            pruneLeaseMs = Date.now() - pruneLeaseStartedAt;
+            abcdStage?.("lease_contended");
+            console.warn("prune lease is held by another invocation; skipping prune and background maintenance this run");
           } else {
-            console.error("refreshPruneLease before prune failed; skipping prune and background maintenance", message);
-          }
-          emitRunLog(run, "failed", "refresh_lease_before_prune");
-          return;
-        }
-        if (!stillHeld) {
-          console.warn("prune lease lost before prune; skipping prune and background maintenance");
-          emitRunLog(run, "skipped", "lease_lost_before_prune");
-          return;
-        }
-        if (budgetRemaining(budget) < DB_PRUNE_PRUNE_QUERY_RESERVE) {
-          console.warn("query headroom insufficient for prune; skipping this run", JSON.stringify({ remaining: budgetRemaining(budget) }));
-        } else {
-          try {
-            pruneCalled = true;
-            prune = await withPhase(metrics, "prune", () => pruneOldPostsBySize(env, { indexState, paidPlan, limitMb, budget, stage: abcdStage }));
-          } catch (error) {
-            if (isQuotaStop(error)) {
-              console.error("pruneOldPostsBySize hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
-              emitRunLog(run, "failed", "prune_quota");
-              return;
+            pruneAttempted = true;
+            try {
+              pruneCalled = true;
+              prune = await withPhase(metrics, "prune", () => pruneOldPostsBySize(env, {
+                indexState: preflight.indexState,
+                paidPlan,
+                limitMb,
+                budget,
+                stage: abcdStage,
+                now: clock,
+                refreshLease: async () => {
+                  consumeQuery(budget);
+                  return refreshPruneLease(env, token, clock());
+                }
+              }));
+            } catch (error) {
+              if (isQuotaStop(error)) {
+                console.error("pruneOldPostsBySize hit D1 daily write quota; ending invocation", error instanceof Error ? error.message : String(error));
+                emitRunLog(run, "failed", "prune_quota");
+                return;
+              }
+              console.error("pruneOldPostsBySize failed; continuing", error instanceof Error ? error.message : String(error));
+            } finally {
+              abcdStage?.("finally_release");
+              const active = prune && prune.sizeBytes !== null ? prune.active : undefined;
+              await withPhase(metrics, "lease", () => releasePruneLease(env, token, active));
+              pruneLeaseMs = Date.now() - pruneLeaseStartedAt;
             }
-            console.error("pruneOldPostsBySize failed; continuing", error instanceof Error ? error.message : String(error));
           }
+        } catch (error) {
+          if (isQuotaStop(error)) {
+            console.error("d1_daily_write_quota_exhausted", "acquire_lease", error instanceof Error ? error.message : String(error));
+            emitRunLog(run, "failed", "acquire_lease");
+            return;
+          }
+          // An acquire error leaves lease ownership unknown; treat it like
+          // contention so this run never starts prune/background work.
+          leaseContended = true;
+          pruneLeaseMs = Date.now() - pruneLeaseStartedAt;
+          console.error("acquirePruneLease failed; skipping prune and background", error instanceof Error ? error.message : String(error));
         }
       }
 
@@ -1110,22 +1058,34 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
         return;
       }
 
-      // A prune result already carries this run's activation; otherwise the
-      // merged entry snapshot is reused. No extra sync_state read here.
-      const pruneActive = prune
-        ? prune.active
-        : !indexState.invalid && indexState.value === "2"
-          ? context.pruneActive
-          : false;
+      let backgroundBlocked = preflight.blockedFull;
+      let backgroundOrphans = preflight.ftsOrphansPending;
+      if (pruneAttempted) {
+        try {
+          consumeQuery(budget);
+          const fresh = await withPhase(metrics, "background", () => readPostPruneBackgroundState(env));
+          backgroundBlocked = fresh.blockedFull;
+          backgroundOrphans = fresh.ftsOrphansPending;
+        } catch (error) {
+          if (isQuotaStop(error)) {
+            markDailyWriteQuotaExhausted(budget);
+            console.error("readPostPruneBackgroundState hit D1 daily write quota; using preflight values", error instanceof Error ? error.message : String(error));
+          } else {
+            console.error("readPostPruneBackgroundState failed; using preflight values", error instanceof Error ? error.message : String(error));
+          }
+          backgroundBlocked = preflight.blockedFull;
+          backgroundOrphans = preflight.ftsOrphansPending;
+        }
+      }
 
       abcdStage?.("bg_plan");
-      const backgroundPlan = planBackgroundTasks({
-        pruneCalled: pruneWindowOpen,
-        pruneActive,
+      const backgroundPlan = planWindowedBackgroundTasks({
+        pruneAttempted,
+        pruneActive: prune ? prune.active : leaseContended,
         pruneDeletedThisRun: prune?.deletedThisRun ?? 0
       });
-      const wantOrphans = settingsOk && context.ftsOrphansPending && backgroundPlan.runFtsOrphans;
-      const wantBackfill = ingestMode === "inline" && backgroundPlan.runSearchBackfill && searchComplete !== 1;
+      const wantOrphans = settingsOk && !leaseContended && backgroundPlan.runFtsOrphans && !backgroundBlocked && backgroundOrphans;
+      const wantBackfill = !leaseContended && ingestMode === "inline" && backgroundPlan.runSearchBackfill && preflight.searchComplete !== 1;
       if (!prefixOverCap && (wantOrphans || wantBackfill)) {
         if (budgetRemaining(budget) < DB_PRUNE_BACKGROUND_QUERY_RESERVE) {
           console.warn("query headroom insufficient for background maintenance; skipping", JSON.stringify({ remaining: budgetRemaining(budget) }));
@@ -1134,7 +1094,7 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
             let canBackfill = true;
             if (wantOrphans) {
               try {
-                await withPhase(metrics, "background", () => cleanupFtsOrphans(env, { paidPlan, limitMb, blockedFull: context.blockedFull, orphansPending: context.ftsOrphansPending, budget, ...(abcdStage === undefined ? {} : { stage: abcdStage }) }));
+                await withPhase(metrics, "background", () => cleanupFtsOrphans(env, { paidPlan, limitMb, blockedFull: backgroundBlocked, orphansPending: backgroundOrphans, budget, ...(abcdStage === undefined ? {} : { stage: abcdStage }) }));
               } catch (error) {
                 if (isQuotaStop(error)) {
                   markDailyWriteQuotaExhausted(budget);
@@ -1180,24 +1140,22 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       measureSummary.inserted = result.inserted;
       measureSummary.indexFailureCount = result.timings?.indexFailureCount ?? 0;
       measureSummary.notificationAttempts = notificationTimings.attempts;
+      pruneSkipReason = pruneAttempted ? "" : leaseContended ? "lease_held" : !state2 ? "not_state_2" : !windowOpen ? "window_closed" : prefixOverCap ? "prefix_cap" : !settingsOk ? "settings" : budgetRemaining(budget) < DB_PRUNE_PRUNE_QUERY_RESERVE + 1 ? "budget" : "";
       if (measure && metrics) Object.assign(run.fields, cronMeasureFields(metrics, measureInput()));
+      run.fields.windowOpen = windowOpen;
+      run.fields.pruneAttempted = pruneAttempted;
+      run.fields.pruneWindowSkipped = pruneWindowSkipped;
+      run.fields.pruneSkipReason = pruneSkipReason;
+      run.fields.pruneLeaseMs = pruneLeaseMs;
+      run.fields.mergedPreflightMs = mergedPreflightMs;
       emitRunLog(run, result.ok && notificationsOk ? "ok" : "failed", result.ok ? (notificationsOk ? null : "notifications") : "rss_sync");
     } catch (error) {
       emitRunLog(run, "failed", "unhandled");
       throw error;
     } finally {
-      abcdStage?.("finally_release");
       if (backgroundChain) {
         finalizer.deferred = true;
-        const settled = backgroundChain.then(releaseLease, releaseLease).then(
-          (released) => {
-            abcdStage?.(released ? "release_delayed" : "release_failed");
-          },
-          () => {
-            abcdStage?.("release_failed");
-          }
-        );
-        const finished = settled.then(
+        const finished = backgroundChain.then(
           () => { finalizer.flush(); },
           () => { finalizer.flush(); }
         );
@@ -1210,15 +1168,7 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
           ctx.waitUntil(finished);
         }
       } else if (measure) {
-        try {
-          const released = await releaseLease();
-          abcdStage?.(released ? "release_direct" : "release_failed");
-        } finally {
-          emitMeasure();
-        }
-      } else {
-        const released = await releaseLease();
-        abcdStage?.(released ? "release_direct" : "release_failed");
+        emitMeasure();
       }
     }
 }

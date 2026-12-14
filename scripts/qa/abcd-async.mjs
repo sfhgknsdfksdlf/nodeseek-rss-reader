@@ -58,6 +58,7 @@ const fixture = {
   rssAttempts: new Map(),
   rssLog: [],
   duplicates: [],
+  expectedDuplicateRounds: new Set(),
   currentRoundId: null,
   currentMode: "ok"
 };
@@ -139,63 +140,63 @@ const V3_INLINE_CUTS = [
   "D"
 ];
 
-const V3_PRE_LEASE = stageIds(["route", "gate_win", "state_read", "settings_read", "size_probe", "cap_decision"]);
-const V3_LEASE = stageIds([...V3_PRE_LEASE, "lease_acquire"]);
-const V3_LEASE_SNAPSHOT = stageIds([...V3_LEASE, "postlease_snapshot"]);
-const V3_LEASE_RSS = stageIds([...V3_LEASE_SNAPSHOT, "wait_first", "fetch_first", "body_decode"]);
-const V3_TAIL = stageIds(["finally_release", "release_direct"]);
-const V3_C2_SPLIT = stageIds([...V3_LEASE_RSS, "split"]);
-const V3_C2_GUID = stageIds([...V3_C2_SPLIT, "guid_extract"]);
-const V3_C2_FEED = stageIds([...V3_C2_GUID, "feed_dedupe"]);
-const V3_C2_EXISTING = stageIds([...V3_C2_FEED, "existing_query"]);
-const V3_C2_CAP = stageIds([...V3_C2_EXISTING, "existing_filter", "cap_select"]);
-const V3_C_PARSED = stageIds([
-  ...V3_C2_CAP,
+// Windowed-prune flow (docs/2026-12-14-prune-window.md): the merged preflight
+// replaces the separate state/settings/size reads, and no lease exists outside
+// the UTC 23:30-00:00 state-2 prune branch. B cuts are now pure prefix returns.
+const V3_PRE_FLOW = stageIds(["route", "gate_win", "state_read", "cap_decision"]);
+const V3_FETCH = stageIds([...V3_PRE_FLOW, "wait_first", "fetch_first", "body_decode"]);
+const V3_AFTER_SPLIT = stageIds([...V3_FETCH, "split"]);
+const V3_AFTER_GUID = stageIds([...V3_AFTER_SPLIT, "guid_extract"]);
+const V3_AFTER_FEED = stageIds([...V3_AFTER_GUID, "feed_dedupe"]);
+const V3_AFTER_EXISTING = stageIds([...V3_AFTER_FEED, "existing_query"]);
+const V3_AFTER_CAP = stageIds([...V3_AFTER_EXISTING, "existing_filter", "cap_select"]);
+const V3_AFTER_PARSE = stageIds([
+  ...V3_AFTER_CAP,
   "candidate_parse",
   "field_parse",
   "html_sanitize",
   "text_extract",
   "retained_candidate"
 ]);
+const V3_D_FOREGROUND = stageIds([
+  ...V3_AFTER_PARSE,
+  "posts_prepare_bind",
+  "fts_premark",
+  "posts_batch",
+  "posts_changes",
+  "fts_input_bigram",
+  "fts_sql_prepare",
+  "fts_batch",
+  "fts_restore",
+  "sync_success"
+]);
+const V3_D_TAIL = stageIds([
+  "prefix_budget",
+  "notify_snapshot",
+  "first_cursor_init",
+  "cursor_commit",
+  "cleanup_gate",
+  "timing_decision",
+  "timing_sampled",
+  "prune_admit",
+  "bg_plan"
+]);
+const V3_D_IDS = stageIds([...V3_D_FOREGROUND, ...V3_D_TAIL]);
+const V3_LEASE_TAIL = stageIds(["lease_acquire", "index_size_check", "finally_release"]);
 
 const V3_CUT_STAGES = {
   A: { ids: stageIds(["route", "gate_win"]), last: "gate_win" },
-  B_state_prelease: { ids: V3_PRE_LEASE, last: "cap_decision" },
-  B_lease_acquire: { ids: stageIds([...V3_LEASE, ...V3_TAIL]), last: "release_direct" },
-  B: { ids: stageIds([...V3_LEASE_SNAPSHOT, ...V3_TAIL]), last: "release_direct" },
-  C2_fetch_decode: { ids: stageIds([...V3_LEASE_RSS, ...V3_TAIL]), last: "release_direct" },
-  C2_split: { ids: stageIds([...V3_C2_SPLIT, ...V3_TAIL]), last: "release_direct" },
-  C2_guid_extract: { ids: stageIds([...V3_C2_GUID, ...V3_TAIL]), last: "release_direct" },
-  C2_feed_dedupe: { ids: stageIds([...V3_C2_FEED, ...V3_TAIL]), last: "release_direct" },
-  C2_existing_query: { ids: stageIds([...V3_C2_EXISTING, ...V3_TAIL]), last: "release_direct" },
-  C2: { ids: stageIds([...V3_C2_CAP, ...V3_TAIL]), last: "release_direct" },
-  C: { ids: stageIds([...V3_C_PARSED, ...V3_TAIL]), last: "release_direct" },
-  D: {
-    ids: stageIds([
-      ...V3_C_PARSED,
-      "posts_prepare_bind",
-      "fts_premark",
-      "posts_batch",
-      "posts_changes",
-      "fts_input_bigram",
-      "fts_sql_prepare",
-      "fts_batch",
-      "fts_restore",
-      "sync_success",
-      "prefix_budget",
-      "notify_snapshot",
-      "first_cursor_init",
-      "cursor_commit",
-      "refresh_before_claim",
-      "cleanup_gate",
-      "timing_decision",
-      "timing_sampled",
-      "prune_admit",
-      "bg_plan",
-      ...V3_TAIL
-    ]),
-    last: "release_direct"
-  }
+  B_state_prelease: { ids: V3_PRE_FLOW, last: "cap_decision" },
+  B_lease_acquire: { ids: V3_PRE_FLOW, last: "cap_decision" },
+  B: { ids: V3_PRE_FLOW, last: "cap_decision" },
+  C2_fetch_decode: { ids: V3_FETCH, last: "body_decode" },
+  C2_split: { ids: V3_AFTER_SPLIT, last: "split" },
+  C2_guid_extract: { ids: V3_AFTER_GUID, last: "guid_extract" },
+  C2_feed_dedupe: { ids: V3_AFTER_FEED, last: "feed_dedupe" },
+  C2_existing_query: { ids: V3_AFTER_EXISTING, last: "existing_query" },
+  C2: { ids: V3_AFTER_CAP, last: "cap_select" },
+  C: { ids: V3_AFTER_PARSE, last: "retained_candidate" },
+  D: { ids: V3_D_IDS, last: "bg_plan" }
 };
 
 const V3_QUEUE_PRODUCER_STAGES = {
@@ -255,7 +256,7 @@ const V3_MAINTENANCE_BACKFILL_STAGES = {
 
 const V3_CLEANUP_STAGES = {
   ids: stageIds([
-    ...V3_CUT_STAGES.D.ids,
+    ...V3_D_IDS,
     "cleanup_settings",
     "cleanup_rss_attempts",
     "cleanup_read_states",
@@ -264,22 +265,17 @@ const V3_CLEANUP_STAGES = {
     "cleanup_user_sessions",
     "cleanup_stamp"
   ]),
-  last: "release_direct"
+  last: "bg_plan"
 };
 
-// A real queue-mode sync round through runScheduled: the producer runs inside
-// the scheduled prefix (state/lease), then the scheduler tail (cleanup/timing/
-// prune admission/release) executes after the enqueue.
+// A real queue-mode sync round through runScheduled: the merged preflight, then
+// the producer, then cleanup/timing/prune admission. No lease outside the
+// window, so the run ends at bg_plan.
 const V3_QUEUE_SYNC_STAGES = {
   ids: stageIds([
     "state_read",
     "shared_state",
-    "settings_read",
-    "size_probe",
     "cap_decision",
-    "lease_acquire",
-    "shared_lease",
-    "postlease_snapshot",
     "fetch",
     "split",
     "cheap_guid",
@@ -294,16 +290,13 @@ const V3_QUEUE_SYNC_STAGES = {
     "send_batch",
     "sync_status",
     "prefix_budget",
-    "refresh_before_claim",
     "cleanup_gate",
     "timing_decision",
     "timing_sampled",
     "prune_admit",
-    "bg_plan",
-    "finally_release",
-    "release_direct"
+    "bg_plan"
   ]),
-  last: "release_direct"
+  last: "bg_plan"
 };
 
 // First-sync (empty snapshot) and repair (invalid window start) both persist a
@@ -490,26 +483,35 @@ const V3_PRUNE_DELETE_STAGES = {
   last: "cursor_state"
 };
 
+// A failed raw-batch release leaves the lease in place; the invocation still
+// finishes its (suppressed) background planning and ends.
 const V3_D_RELEASE_FAILED_STAGES = {
-  ids: stageIds([...V3_CUT_STAGES.D.ids.filter((id) => id !== "release_direct"), "release_failed"]),
-  last: "release_failed"
+  ids: stageIds([...V3_D_IDS, ...V3_LEASE_TAIL]),
+  last: "bg_plan"
 };
 
-// The background chain must finish before the lease is released; the final
-// stage is release_delayed, never release_direct.
-const V3_DELAYED_RELEASE_STAGES = {
-  ids: stageIds([
-    ...V3_CUT_STAGES.D.ids.filter(
-      (id) => id !== "release_direct" && id !== "fts_premark" && id !== "fts_restore" && id !== "first_cursor_init"
-    ),
-    "no_sub_or_caught_up",
-    "backfill_page",
-    "backfill_index_cursor",
-    "backfill_nonempty",
-    "release_delayed"
-  ]),
-  last: "release_delayed"
-};
+// Release now happens BEFORE the background chain, so the lease is gone while
+// backfill still runs. Asserted as a contains-set because the notification
+// stages depend on the cursor left by earlier scenarios.
+const V3_RELEASE_BEFORE_BG_REQUIRED = stageIds([
+  "prune_admit",
+  "lease_acquire",
+  "index_size_check",
+  "finally_release",
+  "bg_plan",
+  "backfill_page",
+  "backfill_nonempty",
+  "backfill_index_cursor"
+]);
+const V3_RELEASE_BEFORE_BG_FORBIDDEN = stageIds([
+  "release_direct",
+  "release_delayed",
+  "release_failed",
+  "postlease_snapshot",
+  "refresh_before_claim",
+  "refresh_before_prune",
+  "shared_lease"
+]);
 
 async function stageDictionary(group) {
   const cached = stageDictCache.get(group.label);
@@ -1108,6 +1110,12 @@ async function seedBackfill(group, count) {
   return result.body;
 }
 
+async function seedWindow(group, params = {}) {
+  const result = await control(group, "/__qa/seed-window", params);
+  expect(result.status === 200, `seed-window failed for ${group.label}: HTTP ${result.status} ${truncate(result.text)}`);
+  return result.body;
+}
+
 async function consumeMessage(group, params, guid, timeoutMs = ROUND_TIMEOUT_MS) {
   const pathname = "/__qa/queue-consume";
   const url = new URL(`http://${WORKER_NAME}${pathname}`);
@@ -1148,6 +1156,26 @@ function d1Sqls(op) {
 function hasSql(round, needle) {
   const target = normalizeSql(needle);
   return round.receipt.d1Ops.some((op) => d1Sqls(op).some((sql) => sql.includes(target)));
+}
+
+function opsMatching(round, needle) {
+  const target = normalizeSql(needle);
+  return round.receipt.d1Ops
+    .map((op, index) => ({ op, index }))
+    .filter(({ op }) => d1Sqls(op).some((sql) => sql.includes(target)));
+}
+
+async function stageBits(group, round) {
+  const dictionary = await stageDictionary(group);
+  const attrs = attrMap(round.receipt);
+  const bitmap = attrs["nd.abcd_stage_bitmap"];
+  expect(typeof bitmap === "string" && bitmap.length === dictionary.bitmapLength, `${round.roundId} missing stage bitmap`);
+  const has = (id) => {
+    const index = dictionary.ids.indexOf(id);
+    expect(index >= 0, `unknown stage id ${id}`);
+    return (Number.parseInt(bitmap[Math.floor(index / 4)], 16) & (1 << (index % 4))) !== 0;
+  };
+  return { has, last: attrs["nd.abcd_stage_last"] };
 }
 
 async function probeSync(group, options) {
@@ -1291,10 +1319,14 @@ async function startOffWorkerOnPersist(group) {
 
 function assertNoBusinessWrites(round) {
   const ops = round.receipt.d1Ops;
-  const batches = ops.filter((op) => op.op === "batch");
+  const writeBatches = ops.filter(
+    (op) =>
+      op.op === "batch" &&
+      (op.statements ?? []).some((statement) => !normalizeSql(statement.sql).startsWith("SELECT"))
+  );
   expect(
-    batches.length === 0,
-    `${round.roundId} unexpected batch write(s): ${truncate(JSON.stringify(batches.map((batch) => batch.statements)), 400)}`
+    writeBatches.length === 0,
+    `${round.roundId} unexpected batch write(s): ${truncate(JSON.stringify(writeBatches.map((batch) => batch.statements)), 400)}`
   );
   for (const op of ops) {
     if (op.op !== "run") continue;
@@ -1355,14 +1387,8 @@ function assertStructuralAnchor(cut, round) {
     expect(round.rssRequests.length === 0, `${round.roundId} A must not fetch RSS`);
   } else if (cut === "B") {
     expect(round.rssRequests.length === 0, `${round.roundId} B must not fetch RSS`);
-    expect(
-      runs.some((op) => normalizeSql(op.sql).includes("WHERE SYNC_STATE.VALUE = ''")),
-      `${round.roundId} B missing lease acquire`
-    );
-    expect(
-      runs.some((op) => normalizeSql(op.sql).startsWith("DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?")),
-      `${round.roundId} B missing lease release`
-    );
+    assertMergedPreflight(round);
+    assertNoLeaseSql(round);
     expect(!hasSql(round, "INSERT OR IGNORE INTO POSTS"), `${round.roundId} B wrote posts`);
     expect(!hasSql(round, "INSERT INTO POSTS_SEARCH"), `${round.roundId} B wrote FTS rows`);
   } else if (cut === "C") {
@@ -1445,10 +1471,14 @@ async function runRound(group, options) {
     queueObservation = false,
     queueBinding = false,
     providerFail = false,
-    skipLeasePostCheck = false
+    skipLeasePostCheck = false,
+    clock,
+    clockMode,
+    fakeSize
   } = options;
   expect(typeof roundId === "string" && roundId.length > 0, "roundId is required");
   expect(off || queueObservation || typeof cut === "string", `round ${roundId} needs cut, off=1, or queue observation`);
+  expect(!(clock && clockMode), `round ${roundId} clock and clockMode are mutually exclusive`);
 
   setFixtureRound(roundId, fixtureMode);
   const waiter = registerReceiptWaiter(roundId);
@@ -1465,6 +1495,9 @@ async function runRound(group, options) {
   if (providerFail) beginParams.providerFail = "1";
   if (fail) beginParams.fail = fail;
   if (log !== undefined) beginParams.log = log ? "1" : "0";
+  if (clock) beginParams.clock = clock;
+  if (clockMode) beginParams.clockMode = clockMode;
+  if (fakeSize !== undefined) beginParams.fakeSize = String(fakeSize);
 
   let begin;
   try {
@@ -1493,6 +1526,19 @@ async function runRound(group, options) {
     expect(begin.body.probe === probe, `begin response probe ${begin.body && begin.body.probe} != ${probe}`);
   }
   expect(begin.body && begin.body.random === (randomValue ?? null), `begin response random ${begin.body && begin.body.random} != ${randomValue ?? null}`);
+  expect(
+    begin.body && (begin.body.clockMode ?? null) === (clockMode ?? null),
+    `begin response clockMode ${begin.body && begin.body.clockMode} != ${clockMode ?? null}`
+  );
+  const expectedClock = clock ? new Date(clock).toISOString() : null;
+  expect(
+    begin.body && (begin.body.clock ?? null) === expectedClock,
+    `begin response clock ${begin.body && begin.body.clock} != ${expectedClock}`
+  );
+  expect(
+    begin.body && (begin.body.fakeSize ?? null) === (fakeSize ?? null),
+    `begin response fakeSize ${begin.body && begin.body.fakeSize} != ${fakeSize ?? null}`
+  );
 
   let clearGateResult = null;
   if (clearGateBefore) clearGateResult = await clearGate(group);
@@ -1531,6 +1577,9 @@ async function runRound(group, options) {
     cut: cut ?? null,
     probe: probe || off || queueObservation,
     randomValue: randomValue ?? null,
+    clockMode: clockMode ?? null,
+    clock: clock ? new Date(clock).toISOString() : null,
+    fakeSize: fakeSize ?? null,
     duplicateStatus,
     providerFail,
     fail: fail ?? null,
@@ -1564,10 +1613,16 @@ async function runRound(group, options) {
 function leaseEntries(ops) {
   const entries = [];
   ops.forEach((op, index) => {
-    const args = op.syncArgs ?? [];
-    const statementArgs = (op.statements ?? []).flatMap((statement) => statement.syncArgs ?? []);
-    if (args.includes("db_prune_lease") || statementArgs.includes("db_prune_lease")) {
-      entries.push({ op, index });
+    if (op.op === "batch") {
+      for (const statement of op.statements ?? []) {
+        if ((statement.syncArgs ?? []).includes("db_prune_lease")) {
+          entries.push({ index, sql: statement.sql, changes: statement.changes });
+        }
+      }
+      return;
+    }
+    if ((op.syncArgs ?? []).includes("db_prune_lease")) {
+      entries.push({ index, sql: op.sql, changes: op.changes });
     }
   });
   return entries;
@@ -1577,18 +1632,11 @@ function assertLeaseLifecycle(round) {
   const entries = leaseEntries(round.receipt.d1Ops);
   if (entries.length === 0) return false;
   const release = entries
-    .filter((entry) => normalizeSql(entry.op.sql).startsWith("DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?"))
+    .filter((entry) => normalizeSql(entry.sql).startsWith("DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?"))
     .pop();
   expect(release, `${round.roundId} acquired a lease but has no conditional release`);
-  expect(release.op.changes === 1, `${round.roundId} lease release changes ${release.op.changes} != 1`);
+  expect(release.changes === 1, `${round.roundId} lease release changes ${release.changes} != 1`);
   expect(release.index === entries[entries.length - 1].index, `${round.roundId} lease release is not the last lease write`);
-  const lastBusiness = round.receipt.d1Ops.reduce((last, op, index) => {
-    const sql = `${normalizeSql(op.sql)} ${(op.statements ?? []).map((statement) => normalizeSql(statement.sql)).join(" ")}`;
-    return /INSERT OR IGNORE INTO POSTS|POSTS_SEARCH|UPDATE SEARCH_INDEX_STATE/.test(sql) ? index : last;
-  }, -1);
-  if (lastBusiness >= 0) {
-    expect(release.index > lastBusiness, `${round.roundId} lease released before the last background business write`);
-  }
   return true;
 }
 
@@ -1899,6 +1947,18 @@ async function runActiveV2Cuts(ctx) {
   return { rounds };
 }
 
+function assertNoLeaseSql(round) {
+  expect(!hasSql(round, "WHERE SYNC_STATE.VALUE = ''"), `${round.roundId} acquired a prune lease`);
+  expect(!hasSql(round, "DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?"), `${round.roundId} released a prune lease`);
+}
+
+function assertMergedPreflight(round) {
+  expect(hasSql(round, "AS INDEX_VALUE"), `${round.roundId} missing merged preflight state row`);
+  expect(hasSql(round, "AS ORPHANS_VALUE"), `${round.roundId} missing merged preflight orphan flag`);
+  expect(hasSql(round, "FROM APP_SETTINGS WHERE KEY IN"), `${round.roundId} missing merged preflight settings`);
+  expect(hasSql(round, "SELECT 1"), `${round.roundId} missing merged preflight size probe`);
+}
+
 function assertV3Boundaries(cut, round) {
   if (cut === "A" || cut === "B_state_prelease" || cut === "B_lease_acquire" || cut === "B") {
     expect(round.rssRequests.length === 0, `${round.roundId} ${cut} must not fetch RSS`);
@@ -1911,30 +1971,19 @@ function assertV3Boundaries(cut, round) {
     expect(normalizeSql(round.receipt.d1Ops[0].sql).startsWith("INSERT INTO SYNC_STATE"), `${round.roundId} A gate claim SQL mismatch`);
     return;
   }
-  if (cut === "B_state_prelease") {
-    expect(hasSql(round, "AS ORPHANS_VALUE"), `${round.roundId} B_state_prelease missing state read`);
-    expect(hasSql(round, "FROM APP_SETTINGS WHERE KEY IN"), `${round.roundId} B_state_prelease missing settings read`);
-    expect(hasSql(round, "SELECT 1"), `${round.roundId} B_state_prelease missing size probe`);
-    expect(!hasSql(round, "WHERE SYNC_STATE.VALUE = ''"), `${round.roundId} B_state_prelease acquired a lease`);
-    expect(!hasSql(round, "AS FIRST_SYNC_DONE"), `${round.roundId} B_state_prelease read the post-lease snapshot`);
-    return;
-  }
-  if (cut === "B_lease_acquire") {
-    expect(hasSql(round, "WHERE SYNC_STATE.VALUE = ''"), `${round.roundId} B_lease_acquire missing lease acquire`);
-    expect(hasSql(round, "DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?"), `${round.roundId} B_lease_acquire missing lease release`);
-    expect(!hasSql(round, "AS FIRST_SYNC_DONE"), `${round.roundId} B_lease_acquire read the post-lease snapshot`);
-    return;
-  }
-  if (cut === "B") {
-    expect(hasSql(round, "AS FIRST_SYNC_DONE"), `${round.roundId} B missing post-lease snapshot`);
-    expect(!hasSql(round, "INSERT OR IGNORE INTO POSTS"), `${round.roundId} B wrote posts`);
+  if (cut === "B_state_prelease" || cut === "B_lease_acquire" || cut === "B") {
+    assertMergedPreflight(round);
+    assertNoLeaseSql(round);
+    expect(!hasSql(round, "INSERT OR IGNORE INTO POSTS"), `${round.roundId} ${cut} wrote posts`);
     return;
   }
   if (cut === "D") {
     assertStructuralAnchor("D", round);
+    assertNoLeaseSql(round);
     return;
   }
   assertNoBusinessWrites(round);
+  assertNoLeaseSql(round);
   if (cut === "C2_feed_dedupe") {
     expect(!hasSql(round, "SELECT GUID FROM POSTS WHERE GUID IN"), `${round.roundId} C2_feed_dedupe queried existing GUIDs`);
   }
@@ -1982,8 +2031,8 @@ async function runV3ReleaseFailed(ctx) {
       fail: "release-once",
       fixtureMode: "ok",
       log: true,
-      clearGateBefore: true,
       randomValue: 0,
+      clockMode: "window",
       skipLeasePostCheck: true
     })
   );
@@ -1994,6 +2043,10 @@ async function runV3ReleaseFailed(ctx) {
     `${round.roundId} release fault ${JSON.stringify(round.receipt.d1Faults)}`
   );
   expect(hasSql(round, "INSERT OR IGNORE INTO POSTS"), `${round.roundId} release-failed D business write missing`);
+  const bits = await stageBits(group, round);
+  expect(bits.has("finally_release"), `${round.roundId} release-failed missing finally_release`);
+  expect(!bits.has("backfill_page"), `${round.roundId} background ran after a failed release`);
+  expect(!bits.has("orphan_tri"), `${round.roundId} FTS orphan cleanup ran after a failed release`);
   const stillLeased = await snapshot(group);
   expect(stillLeased.lease !== null, `${round.roundId} failed release did not leave the lease present`);
   await clearGate(group);
@@ -2002,11 +2055,11 @@ async function runV3ReleaseFailed(ctx) {
   return { leasePresentBeforeCleanup: stillLeased.lease !== null };
 }
 
-async function runV3DelayedRelease(ctx) {
+async function runV3ReleaseBeforeBackground(ctx) {
   const group = await getGroup("v3-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
   await seedDefault(group);
-  // Force the post-sync background backfill path so the lease must be released
-  // only after the waitUntil chain settles.
+  // complete=0 forces the run-local backfill, which must run only after the
+  // raw-batch release has already removed the lease.
   await resetSearch(group, 0, 0);
   const round = recordRound(
     ctx,
@@ -2015,18 +2068,27 @@ async function runV3DelayedRelease(ctx) {
       cut: "D",
       fixtureMode: "ok",
       log: true,
-      clearGateBefore: true,
-      randomValue: 0
+      randomValue: 0,
+      clockMode: "window"
     })
   );
   assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
-  await assertStageAttrs(group, round, V3_DELAYED_RELEASE_STAGES);
-  const attrs = attrMap(round.receipt);
-  expect(attrs["nd.abcd_stage_last"] === "release_delayed", `${round.roundId} last ${attrs["nd.abcd_stage_last"]} != release_delayed`);
+  await assertStageContainsFrom(group, round.roundId, round.receipt.spanAttributes, V3_RELEASE_BEFORE_BG_REQUIRED, V3_RELEASE_BEFORE_BG_FORBIDDEN);
+  const bits = await stageBits(group, round);
+  expect(
+    ["backfill_page", "backfill_nonempty", "backfill_empty_complete", "backfill_index_cursor"].includes(bits.last),
+    `${round.roundId} last stage ${bits.last} is not a background backfill stage`
+  );
   expect(round.receipt.drained === true, `${round.roundId} background chain did not drain`);
+  const releaseOps = opsMatching(round, "DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?");
+  expect(releaseOps.length === 1, `${round.roundId} expected exactly one release, got ${releaseOps.length}`);
+  const releaseIndex = releaseOps[0].index;
+  const backgroundFts = opsMatching(round, "INSERT INTO POSTS_SEARCH_TRIGRAM").filter(({ index }) => index > releaseIndex);
+  expect(backgroundFts.length >= 1, `${round.roundId} no backfill FTS write after the release`);
   const snap = await snapshot(group);
-  expect(snap.lease === null, `${round.roundId} lease still present after delayed release`);
-  return { last: attrs["nd.abcd_stage_last"], drained: round.receipt.drained, searchComplete: snap.searchComplete };
+  expect(snap.lease === null, `${round.roundId} lease still present after release`);
+  expect(snap.searchComplete === 0, `${round.roundId} nonempty backfill should leave complete=0, got ${snap.searchComplete}`);
+  return { last: bits.last, drained: round.receipt.drained, searchComplete: snap.searchComplete };
 }
 
 async function runV3Loser(ctx) {
@@ -2619,9 +2681,487 @@ async function runV3IndexBuild(ctx) {
   return { state: body.result.state };
 }
 
+const WINDOW_GROUP_VARS = { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" };
+
+function utcIsoAt(hours, minutes, seconds = 0, ms = 0) {
+  const value = new Date();
+  value.setUTCHours(hours, minutes, seconds, ms);
+  return value.toISOString();
+}
+
+function minuteKeyOf(ms) {
+  return Math.floor(ms / 60000).toString();
+}
+
+async function waitFor(predicate, label, timeoutMs = ROUND_TIMEOUT_MS * 2) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`${label} timed out after ${timeoutMs}ms`);
+    await delay(200);
+  }
+}
+
+async function leaseOpCounts(round) {
+  let acquire = 0;
+  let refresh = 0;
+  let release = 0;
+  for (const op of round.receipt.d1Ops) {
+    const sqls = d1Sqls(op);
+    const touched =
+      (op.syncArgs ?? []).includes("db_prune_lease") ||
+      (op.statements ?? []).some((statement) => (statement.syncArgs ?? []).includes("db_prune_lease"));
+    if (!touched) continue;
+    if (sqls.some((sql) => sql.includes("WHERE SYNC_STATE.VALUE = ''"))) acquire += 1;
+    else if (sqls.some((sql) => sql.startsWith("UPDATE SYNC_STATE SET UPDATED_AT = ? WHERE KEY = ? AND VALUE = ?"))) refresh += 1;
+    else if (sqls.some((sql) => sql.startsWith("DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?"))) release += 1;
+  }
+  return { acquire, refresh, release };
+}
+
+function releaseBatch(round) {
+  return round.receipt.d1Ops.find(
+    (op) =>
+      op.op === "batch" &&
+      (op.statements ?? []).some(
+        (statement) =>
+          normalizeSql(statement.sql).startsWith("DELETE FROM SYNC_STATE WHERE KEY = ? AND VALUE = ?") &&
+          (statement.syncArgs ?? []).includes("db_prune_lease")
+      )
+  );
+}
+
+function releaseActiveValue(batch) {
+  const statement = (batch?.statements ?? []).find((entry) => (entry.syncArgs ?? [])[0] === "db_prune_active");
+  return statement ? statement.syncArgs[1] : null;
+}
+
+async function runWindowSkipOutside(ctx) {
+  const group = await getGroup("v3-window", WINDOW_GROUP_VARS);
+  await seedWindow(group, { state: "2", active: "1", searchComplete: "0" });
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `window-skip-outside-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      randomValue: 0,
+      clockMode: "outside"
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  const bits = await stageBits(group, round);
+  expect(bits.has("state_read") && bits.has("cap_decision"), `${round.roundId} missing merged preflight stages`);
+  expect(!bits.has("lease_acquire") && !bits.has("lease_contended"), `${round.roundId} acquired a lease outside the window`);
+  expect(!bits.has("finally_release") && !bits.has("index_size_check"), `${round.roundId} ran the prune branch outside the window`);
+  expect(bits.has("backfill_page"), `${round.roundId} backfill did not run despite a stale active flag`);
+  const counts = await leaseOpCounts(round);
+  expect(counts.acquire === 0 && counts.refresh === 0 && counts.release === 0, `${round.roundId} lease ops outside window: ${JSON.stringify(counts)}`);
+  expect(!hasSql(round, "DELETE FROM POSTS WHERE"), `${round.roundId} pruned outside the window`);
+  const snap = await snapshot(group);
+  const timing = snap.lastCronTiming;
+  expect(snap.indexState === "2", `${round.roundId} indexState ${snap.indexState} != 2`);
+  expect(snap.pruneActive === true, `${round.roundId} stale active flag was not preserved`);
+  expect(snap.lease === null, `${round.roundId} lease present outside the window`);
+  expect(snap.searchComplete === 0, `${round.roundId} nonempty backfill should leave complete=0`);
+  expect(timing && timing.timings, `${round.roundId} missing last_cron_timing`);
+  expect(timing.timings.windowOpen === false, `${round.roundId} windowOpen ${timing.timings.windowOpen} != false`);
+  expect(typeof timing.timings.mergedPreflightMs === "number", `${round.roundId} missing mergedPreflightMs timing`);
+  expect(
+    snap.indexState === "2" && timing.timings.windowOpen === false,
+    `${round.roundId} pruneWindowSkipped must be true for state 2 outside the window`
+  );
+  return { indexState: snap.indexState, searchComplete: snap.searchComplete, pruneActive: snap.pruneActive };
+}
+
+async function runWindowState0(ctx) {
+  const group = await getGroup("v3-window", WINDOW_GROUP_VARS);
+  await seedWindow(group, { state: "0", updatedAt: utcIsoAt(12, 0), dropIndex: "1", searchComplete: "1" });
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `window-state0-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      randomValue: 0,
+      clockMode: "window"
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  await assertStageAttrs(group, round, {
+    ids: stageIds([
+      "route", "gate_win", "state_read", "cap_decision", "wait_first", "fetch_first", "body_decode",
+      "split", "guid_extract", "feed_dedupe", "existing_query", "existing_filter", "cap_select",
+      "candidate_parse", "field_parse", "html_sanitize", "text_extract", "retained_candidate",
+      "posts_prepare_bind", "fts_premark", "posts_batch", "posts_changes", "fts_input_bigram",
+      "fts_sql_prepare", "fts_batch", "fts_restore", "sync_success", "prefix_budget",
+      "notify_snapshot", "first_cursor_init", "cursor_commit", "claim", "ddl", "verify", "state_commit"
+    ]),
+    last: "state_commit"
+  });
+  assertNoLeaseSql(round);
+  expect(round.rssRequests.length === 1, `${round.roundId} expected 1 RSS request, got ${round.rssRequests.length}`);
+  expect(!hasSql(round, "DELETE FROM RSS_FETCH_ATTEMPTS"), `${round.roundId} cleanup ran before the state-0 build return`);
+  const snap = await snapshot(group);
+  expect(snap.indexState === "2", `${round.roundId} state 0 did not build/verify to 2: ${snap.indexState}`);
+  expect(snap.lease === null, `${round.roundId} lease present during a state-0 build`);
+  expect(snap.posts >= 1, `${round.roundId} state-0 round did not sync a post`);
+  return { indexState: snap.indexState, posts: snap.posts };
+}
+
+async function runWindowState1Start(ctx) {
+  const group = await getGroup("v3-window", WINDOW_GROUP_VARS);
+  await seedWindow(group, { state: "1", updatedAt: new Date().toISOString(), searchComplete: "1" });
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `window-state1-start-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      randomValue: 0,
+      clockMode: "outside"
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "state_recovery", role: "sync", tag: "inline-v3" });
+  await assertStageAttrs(group, round, {
+    ids: stageIds(["route", "gate_win", "state_read", "state_recovery"]),
+    last: "state_recovery"
+  });
+  assertNoLeaseSql(round);
+  expect(round.rssRequests.length === 0, `${round.roundId} state-1 recovery fetched RSS`);
+  for (const needle of ["INSERT OR IGNORE INTO POSTS", "DELETE FROM RSS_FETCH_ATTEMPTS", "DELETE FROM READ_STATES", "LAST_CRON_TIMING"]) {
+    expect(!hasSql(round, needle), `${round.roundId} state-1 recovery ran ${needle}`);
+  }
+  const snap = await snapshot(group);
+  expect(snap.indexState === "2", `${round.roundId} state-1 recovery did not promote: ${snap.indexState}`);
+  expect(snap.lease === null, `${round.roundId} state-1 recovery took a lease`);
+  return { indexState: snap.indexState };
+}
+
+const WINDOW_PRUNE_FAKE_SIZE = 500_000_000;
+
+async function runWindowState2Prune(ctx) {
+  const group = await getGroup("v3-window", WINDOW_GROUP_VARS);
+
+  await seedWindow(group, { candidates: 150, state: "2", searchComplete: "1" });
+  const full = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `window-state2-prune-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      randomValue: 0,
+      clockMode: "window",
+      fakeSize: WINDOW_PRUNE_FAKE_SIZE
+    })
+  );
+  assertDispatchAndReceipt(full, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  const fullBits = await stageBits(group, full);
+  for (const id of ["prune_admit", "lease_acquire", "index_size_check", "candidate_page", "reserve", "delete_batch", "finally_release", "bg_plan"]) {
+    expect(fullBits.has(id), `${full.roundId} missing ${id}`);
+  }
+  for (const id of ["lease_contended", "release_delayed", "release_failed", "postlease_snapshot", "refresh_before_prune"]) {
+    expect(!fullBits.has(id), `${full.roundId} unexpectedly has ${id}`);
+  }
+  const fullCounts = await leaseOpCounts(full);
+  expect(fullCounts.acquire === 1, `${full.roundId} acquire ${fullCounts.acquire} != 1`);
+  expect(fullCounts.refresh >= 2, `${full.roundId} refresh ${fullCounts.refresh} < 2 for 2 batches`);
+  expect(fullCounts.release === 1, `${full.roundId} release ${fullCounts.release} != 1`);
+  const cleanupIdx = opsMatching(full, "LAST_CLEANUP_AT")[0];
+  const acquireIdx = opsMatching(full, "WHERE SYNC_STATE.VALUE = ''")[0];
+  expect(cleanupIdx && acquireIdx && acquireIdx.index > cleanupIdx.index, `${full.roundId} lease acquired before cleanup`);
+  const fullRelease = releaseBatch(full);
+  expect(fullRelease, `${full.roundId} missing raw-batch release`);
+  expect(releaseActiveValue(fullRelease) !== null, `${full.roundId} release did not write a final active flag`);
+  let fullSnap = await snapshot(group);
+  expect(fullSnap.lease === null, `${full.roundId} lease present after release`);
+  expect(fullSnap.posts === 1, `${full.roundId} posts ${fullSnap.posts} != 1 after pruning 150`);
+  expect(fullSnap.deletedToday === 150, `${full.roundId} deletedToday ${fullSnap.deletedToday} != 150`);
+  expect(releaseActiveValue(fullRelease) === (fullSnap.pruneActive ? "1" : "0"), `${full.roundId} release active != final active`);
+
+  await seedWindow(group, { candidates: 150, state: "2", searchComplete: "1" });
+  const midnight = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `window-state2-midnight-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      randomValue: 0,
+      clockMode: "window-then-midnight",
+      fakeSize: WINDOW_PRUNE_FAKE_SIZE
+    })
+  );
+  assertDispatchAndReceipt(midnight, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  const midnightCounts = await leaseOpCounts(midnight);
+  expect(midnightCounts.acquire === 1, `${midnight.roundId} acquire ${midnightCounts.acquire} != 1`);
+  expect(midnightCounts.refresh === 1, `${midnight.roundId} refresh ${midnightCounts.refresh} != 1 after 00:00`);
+  expect(midnightCounts.release === 1, `${midnight.roundId} release ${midnightCounts.release} != 1`);
+  const deleteBatches = opsMatching(midnight, "DELETE FROM POSTS WHERE").filter(({ op }) => op.op === "batch");
+  expect(deleteBatches.length === 1, `${midnight.roundId} delete batches ${deleteBatches.length} != 1 after 00:00`);
+  const midnightRelease = releaseBatch(midnight);
+  expect(midnightRelease && releaseActiveValue(midnightRelease) === "1", `${midnight.roundId} release did not persist active=1`);
+  const midnightSnap = await snapshot(group);
+  expect(midnightSnap.lease === null, `${midnight.roundId} lease present after release`);
+  expect(midnightSnap.posts === 51, `${midnight.roundId} posts ${midnightSnap.posts} != 51 (100 deleted, one new)`);
+  expect(midnightSnap.deletedToday === 100, `${midnight.roundId} deletedToday ${midnightSnap.deletedToday} != 100`);
+  expect(midnightSnap.pruneActive === true, `${midnight.roundId} final active flag not true`);
+
+  return { fullPosts: fullSnap.posts, midnightPosts: midnightSnap.posts };
+}
+
+async function runLeaseContended(ctx) {
+  const group = await getGroup("v3-window", WINDOW_GROUP_VARS);
+  const leaseToken = `qa-held-lease-${RUN_STAMP}`;
+  await seedWindow(group, {
+    state: "2",
+    searchComplete: "1",
+    leaseHeld: "1",
+    leaseToken,
+    leaseUpdatedAt: utcIsoAt(23, 35)
+  });
+  const round = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `lease-contended-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      log: true,
+      randomValue: 0,
+      clockMode: "window",
+      skipLeasePostCheck: true
+    })
+  );
+  assertDispatchAndReceipt(round, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  const bits = await stageBits(group, round);
+  for (const id of ["prune_admit", "lease_acquire", "lease_contended", "bg_plan"]) {
+    expect(bits.has(id), `${round.roundId} missing ${id}`);
+  }
+  for (const id of ["index_size_check", "finally_release", "backfill_page", "orphan_tri"]) {
+    expect(!bits.has(id), `${round.roundId} ran ${id} after lease contention`);
+  }
+  const counts = await leaseOpCounts(round);
+  expect(counts.acquire === 1, `${round.roundId} acquire ${counts.acquire} != 1`);
+  expect(counts.refresh === 0 && counts.release === 0, `${round.roundId} touched the held lease: ${JSON.stringify(counts)}`);
+  expect(!hasSql(round, "DELETE FROM POSTS WHERE"), `${round.roundId} pruned without the lease`);
+  const snap = await snapshot(group);
+  expect(snap.lease === leaseToken, `${round.roundId} pre-held lease changed: ${truncate(snap.lease)}`);
+  expect(snap.posts === 1, `${round.roundId} sync did not insert: posts ${snap.posts}`);
+  return { leaseToken, posts: snap.posts };
+}
+
+async function runMergedPreflightFailure(ctx) {
+  const group = await getGroup("v3-window", WINDOW_GROUP_VARS);
+
+  await seedWindow(group, { state: "2", searchComplete: "1" });
+  const before = await snapshot(group);
+  const fallback = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `preflight-fallback-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      fail: "preflight-once",
+      log: true,
+      randomValue: 0,
+      clockMode: "outside"
+    })
+  );
+  assertDispatchAndReceipt(fallback, { drawCalls: 1, cut: "D", path: "D", role: "sync", tag: "inline-v3" });
+  expect(
+    fallback.receipt.d1Faults && fallback.receipt.d1Faults.matched === 1 && fallback.receipt.d1Faults.injected === 1,
+    `${fallback.roundId} preflight fault ${JSON.stringify(fallback.receipt.d1Faults)}`
+  );
+  const failedBatch = fallback.receipt.d1Ops.find(
+    (op) => op.op === "batch" && op.error && d1Sqls(op).some((sql) => sql.includes("AS INDEX_VALUE"))
+  );
+  expect(failedBatch, `${fallback.roundId} merged preflight batch did not fail`);
+  expect(hasSql(fallback, "AS INDEX_VALUE"), `${fallback.roundId} missing fallback readCronState`);
+  expect(
+    fallback.receipt.d1Ops.some((op) => op.op === "first" && d1Sqls(op).some((sql) => sql.includes("AS INDEX_VALUE"))),
+    `${fallback.roundId} fallback did not use a separate state read`
+  );
+  expect(
+    fallback.receipt.d1Ops.some((op) => op.op === "all" && d1Sqls(op).some((sql) => sql.includes("FROM APP_SETTINGS WHERE KEY IN"))),
+    `${fallback.roundId} fallback did not use a separate settings read`
+  );
+  expect(
+    fallback.receipt.d1Ops.some((op) => op.op === "run" && d1Sqls(op).some((sql) => sql.startsWith("SELECT 1"))),
+    `${fallback.roundId} fallback did not use a separate size probe`
+  );
+  expect(fallback.rssRequests.length === 1, `${fallback.roundId} sync did not continue after the fallback`);
+  expect(!hasSql(fallback, "DELETE FROM POSTS WHERE"), `${fallback.roundId} pruned in the fallback round`);
+  expect(hasSql(fallback, "INSERT OR IGNORE INTO POSTS"), `${fallback.roundId} fallback round wrote no post`);
+  const afterFallback = await snapshot(group);
+  expect(afterFallback.posts === before.posts + 1, `${fallback.roundId} posts ${afterFallback.posts} != ${before.posts + 1}`);
+  expect(afterFallback.lease === null, `${fallback.roundId} fallback round took a lease`);
+
+  await seedWindow(group, { state: "2", searchComplete: "1" });
+  const beforeEnd = await snapshot(group);
+  const ended = recordRound(
+    ctx,
+    await runRound(group, {
+      roundId: `preflight-fallback-fail-${RUN_STAMP}`,
+      cut: "D",
+      fixtureMode: "ok",
+      fail: "preflight-fallback-once",
+      log: true,
+      randomValue: 0,
+      clockMode: "outside"
+    })
+  );
+  assertDispatchAndReceipt(ended, { drawCalls: 1, cut: "D", path: "failed", role: "sync", tag: "inline-v3" });
+  expect(
+    ended.receipt.d1Faults && ended.receipt.d1Faults.matched === 2 && ended.receipt.d1Faults.injected === 2,
+    `${ended.roundId} fallback-fail faults ${JSON.stringify(ended.receipt.d1Faults)}`
+  );
+  expect(ended.rssRequests.length === 0, `${ended.roundId} sync ran after the fallback failed`);
+  for (const needle of ["INSERT OR IGNORE INTO POSTS", "DELETE FROM RSS_FETCH_ATTEMPTS", "LAST_CRON_TIMING"]) {
+    expect(!hasSql(ended, needle), `${ended.roundId} wrote ${needle} after the fallback failed`);
+  }
+  const afterEnd = await snapshot(group);
+  expect(afterEnd.posts === beforeEnd.posts, `${ended.roundId} post count changed ${beforeEnd.posts} -> ${afterEnd.posts}`);
+  return { posts: afterFallback.posts };
+}
+
+function beginAndDispatch(group, roundId, beginParams) {
+  const waiter = registerReceiptWaiter(roundId);
+  return (async () => {
+    let begin;
+    try {
+      begin = await control(group, "/__qa/begin", { round: roundId, ...beginParams });
+    } catch (error) {
+      discardReceiptWaiter(roundId);
+      throw error;
+    }
+    if (begin.status !== 200) {
+      discardReceiptWaiter(roundId);
+      throw new Error(`begin failed for ${roundId}: HTTP ${begin.status} ${truncate(begin.text)}`);
+    }
+    let resolved = false;
+    const dispatch = group.worker
+      .fetch(`http://${WORKER_NAME}/__scheduled?cron=${encodeURIComponent(SYNC_CRON)}`)
+      .then(async (response) => {
+        const text = await response.text();
+        resolved = true;
+        return { status: response.status, text, resolvedAt: Date.now() };
+      });
+    return { roundId, begin: begin.body, dispatch, waiter, isResolved: () => resolved };
+  })();
+}
+
+async function settleOverlapRound(open) {
+  const [receipt, dispatch] = await Promise.all([
+    settle(withTimeout(open.waiter, ROUND_TIMEOUT_MS * 2, `${open.roundId} receipt`)),
+    settle(withTimeout(open.dispatch, ROUND_TIMEOUT_MS * 2, `${open.roundId} dispatch`))
+  ]);
+  expect(receipt.ok, `${open.roundId} receipt failed: ${receipt.ok ? "" : messageOf(receipt.error)}`);
+  expect(dispatch.ok, `${open.roundId} dispatch failed: ${dispatch.ok ? "" : messageOf(dispatch.error)}`);
+  return { receipt: receipt.value.receipt, ackAt: receipt.value.ackAt, dispatch: dispatch.value };
+}
+
+function postsBatchChanges(receipt) {
+  const values = [];
+  for (const op of receipt.d1Ops) {
+    for (const statement of op.statements ?? []) {
+      if (normalizeSql(statement.sql).startsWith("INSERT OR IGNORE INTO POSTS")) values.push(statement.changes);
+    }
+  }
+  return values;
+}
+
+async function runOverlapCrossMinute(ctx) {
+  const group = await getGroup("v3-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "3" });
+  const guid = `qa-overlap-${RUN_STAMP}`;
+  await waitFor(() => {
+    const second = Math.floor((Date.now() % 60000) / 1000);
+    return second >= 50 && second <= 54;
+  }, "overlap minute alignment", 90000);
+  await seedDefault(group, { resetCursor: true });
+  await clearGate(group);
+  const before = await snapshot(group);
+
+  const roundAId = `overlap-a-${RUN_STAMP}`;
+  setFixtureRound(roundAId, `fixed:${guid}`);
+  const a = await beginAndDispatch(group, roundAId, { cut: "D", log: "1", random: "0" });
+  const tickA = await waitFor(async () => {
+    const snap = await snapshot(group);
+    return snap.inlineTickMinute && /^\d+$/.test(snap.inlineTickMinute) ? snap.inlineTickMinute : null;
+  }, "round A gate claim");
+  expect(!a.isResolved(), "round A finished before the minute rolled over; overlap not exercised");
+  await waitFor(() => minuteKeyOf(Date.now()) !== tickA, "UTC minute rollover", 90000);
+  expect(!a.isResolved(), "round A finished before round B was dispatched; overlap not exercised");
+
+  const roundBId = `overlap-b-${RUN_STAMP}`;
+  setFixtureRound(roundBId, `fixed:${guid}`);
+  const b = await beginAndDispatch(group, roundBId, { cut: "D", log: "1", random: "0" });
+  const tickB = await waitFor(async () => {
+    const snap = await snapshot(group);
+    const value = snap.inlineTickMinute;
+    return value && value !== tickA ? value : null;
+  }, "round B gate claim in the next minute");
+  expect(tickB !== tickA, `round B claimed the same gate minute ${tickB}`);
+
+  const [aResult, bResult] = await Promise.all([settleOverlapRound(a), settleOverlapRound(b)]);
+  const aChanges = postsBatchChanges(aResult.receipt);
+  const bChanges = postsBatchChanges(bResult.receipt);
+  const insertedTotal = [...aChanges, ...bChanges].reduce((sum, value) => sum + (value ?? 0), 0);
+  expect(insertedTotal === 1, `overlap inserted ${insertedTotal} posts, expected exactly 1`);
+  expect([...aChanges, ...bChanges].filter((value) => value === 1).length === 1, `overlap inserted batch changes ${JSON.stringify([...aChanges, ...bChanges])}`);
+  for (const [label, result] of [["A", aResult], ["B", bResult]]) {
+    expect(result.receipt && result.receipt.handlerError === null, `overlap ${label} handlerError ${result.receipt && result.receipt.handlerError}`);
+    expect(result.receipt && result.receipt.drained === true, `overlap ${label} waitUntil drain incomplete`);
+    expect(result.dispatch.status === 200, `overlap ${label} dispatch HTTP ${result.dispatch.status}`);
+  }
+  const after = await snapshot(group);
+  expect(after.posts === before.posts + 1, `overlap posts ${after.posts} != ${before.posts + 1}`);
+  expect(after.pushLogs === before.pushLogs, `overlap wrote push logs: ${after.pushLogs} != ${before.pushLogs}`);
+  expect(after.searchComplete === 1, `overlap searchComplete ${after.searchComplete} != 1`);
+  expect(after.lease === null, "overlap left a lease behind");
+  expect(after.notificationCursor.postId === String(after.maxPostId + 1), `overlap cursor ${after.notificationCursor.postId} != ${after.maxPostId + 1}`);
+  expect(fixture.duplicates.length === 0, `overlap produced duplicate receipts: ${fixture.duplicates.join(",")}`);
+
+  for (const [open, result, tick] of [[a, aResult, tickA], [b, bResult, tickB]]) {
+    recordRound(ctx, {
+      roundId: open.roundId,
+      cron: SYNC_CRON,
+      off: false,
+      queueObservation: false,
+      queueBinding: false,
+      cut: "D",
+      probe: false,
+      randomValue: 0,
+      clockMode: null,
+      clock: null,
+      fakeSize: null,
+      duplicateStatus: null,
+      providerFail: false,
+      fail: null,
+      log: true,
+      fixtureMode: `fixed:${guid}`,
+      begin: open.begin,
+      clearGate: null,
+      dispatchCallAt: Date.now(),
+      receipt: result.receipt,
+      receiptAckAt: result.ackAt,
+      receiptError: null,
+      dispatch: result.dispatch,
+      dispatchError: null,
+      rssRequests: rssRequestsFor(open.roundId),
+      overlapTick: tick
+    });
+  }
+  return { tickA, tickB, posts: after.posts, cursor: after.notificationCursor.postId };
+}
+
 const V3_503_STAGES = {
-  ids: stageIds([...V3_LEASE_SNAPSHOT, "wait_first", "fetch_first", "body_decode", "fetch_503", "wait_retry", "fetch_retry", ...V3_TAIL]),
-  last: "release_direct"
+  ids: stageIds([...V3_PRE_FLOW, "wait_first", "fetch_first", "body_decode", "fetch_503", "wait_retry", "fetch_retry"]),
+  last: "fetch_503"
 };
 
 const V3_PROBE_CUTS = [
@@ -3451,10 +3991,12 @@ async function runRepairStage() {
 async function runDuplicateSelfTest(ctx) {
   const group = await getGroup("v2-gate", { INGEST_MODE: "inline", ABCD_EXPERIMENT: "2" });
   await seedDefault(group);
+  const roundId = `duplicate-selftest-${RUN_STAMP}`;
+  fixture.expectedDuplicateRounds.add(roundId);
   const round = recordRound(
     ctx,
     await runRound(group, {
-      roundId: `duplicate-selftest-${RUN_STAMP}`,
+      roundId,
       cut: "A",
       fixtureMode: "ok",
       log: true,
@@ -3491,7 +4033,7 @@ async function runGateStage() {
 async function runV3Scenarios() {
   await runScenario("v3-gate-matrix", runV3GateMatrix);
   await runScenario("v3-release-failed", runV3ReleaseFailed);
-  await runScenario("v3-delayed-release", runV3DelayedRelease);
+  await runScenario("v3-delayed-release", runV3ReleaseBeforeBackground);
   await runScenario("v3-loser", runV3Loser);
   await runScenario("v3-queue-observation", runV3QueueObservation);
   await runScenario("v3-queue-producer", runV3QueueProducer);
@@ -3504,6 +4046,24 @@ async function runV3Scenarios() {
   await runScenario("v3-prune", runV3Prune);
   await runScenario("v3-index-build", runV3IndexBuild);
   await runScenario("v3-synthetic-probe", runV3SyntheticProbe);
+  await runWindowScenarios();
+}
+
+async function runWindowScenarios() {
+  await runScenario("window-skip-outside", runWindowSkipOutside);
+  await runScenario("window-state0", runWindowState0);
+  await runScenario("window-state1-start", runWindowState1Start);
+  await runScenario("window-state2-prune", runWindowState2Prune);
+  await runScenario("lease-contended", runLeaseContended);
+  await runScenario("merged-preflight-failure", runMergedPreflightFailure);
+  await runScenario("overlap-cross-minute", runOverlapCrossMinute);
+}
+
+async function runWindowStage() {
+  await startFixture().catch((error) => {
+    throw blockedError(`fixture server failed: ${messageOf(error)}`);
+  });
+  await runWindowScenarios();
 }
 
 async function runV3Stage() {
@@ -3535,6 +4095,7 @@ const STAGES = {
   gate: runGateStage,
   v3: runV3Stage,
   "v3-prune": runV3PruneStage,
+  window: runWindowStage,
   matrix: runMatrixStage,
   v1: runV1Stage,
   c2c: runC2CStage,
@@ -3774,14 +4335,15 @@ async function main() {
       error: "fixture server did not close before final status"
     });
   }
-  if (fixture.duplicates.length > 0) {
+  const unexpectedDuplicates = fixture.duplicates.filter((id) => !fixture.expectedDuplicateRounds.has(id));
+  if (unexpectedDuplicates.length > 0) {
     scenarios.push({
       name: "fixture:duplicate-receipts",
       status: "FAIL",
-      roundId: fixture.duplicates.join(","),
+      roundId: unexpectedDuplicates.join(","),
       evidencePath: null,
       ms: 0,
-      error: `duplicate receipts: ${fixture.duplicates.join(",")}`
+      error: `duplicate receipts: ${unexpectedDuplicates.join(",")}`
     });
   }
 

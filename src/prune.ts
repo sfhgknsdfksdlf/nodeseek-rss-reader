@@ -187,6 +187,9 @@ export interface CronStateSnapshot {
   blockedFull: boolean;
   ftsOrphansPending: boolean;
   searchComplete: number;
+  // Row-existence semantics: the first_sync_done row being present means the
+  // first sync already completed (same decode as readIndexStateAfterLease).
+  firstSyncDone: boolean;
 }
 
 export interface IndexVerification {
@@ -225,6 +228,9 @@ export interface PruneGateOptions {
   now?: () => Date;
   budget?: QueryBudget;
   stage?: AbcdStageFn;
+  // Called before every batch; false means the lease is no longer held, so the
+  // loop records "prune lease lost" and stops without touching later batches.
+  refreshLease?: () => Promise<boolean>;
 }
 
 // budgetRemaining() is already net of DB_PRUNE_FINAL_QUERY_RESERVE; stages
@@ -267,13 +273,19 @@ export async function refreshPruneLease(env: Env, token: string, now: Date = new
   }
 }
 
-// Returns whether the DELETE executed without error. The original swallow is
-// preserved (a release failure must never abort cron work), but the boolean lets
-// callers record release_failed instead of marking a failed round as released.
-export async function releasePruneLease(env: Env, token: string): Promise<boolean> {
+// One raw batch, deliberately outside the QueryBudget so an exhausted budget can
+// never strand the lease. The optional active upsert persists the final flag the
+// run decided on and is skipped when the caller passes no flag. Returns true only
+// when this token actually deleted the lease row, so a lease that already
+// disappeared reports false instead of pretending to have released something.
+export async function releasePruneLease(env: Env, token: string, active?: boolean): Promise<boolean> {
   try {
-    const result = await env.DB.prepare("DELETE FROM sync_state WHERE key = ? AND value = ?").bind(DB_PRUNE_LEASE_KEY, token).run();
-    return Number(result.meta?.changes ?? 0) === 1;
+    const statements: D1PreparedStatement[] = [
+      env.DB.prepare("DELETE FROM sync_state WHERE key = ? AND value = ?").bind(DB_PRUNE_LEASE_KEY, token)
+    ];
+    if (active !== undefined) statements.push(stateUpsert(env, STATE_ACTIVE_KEY, active ? "1" : "0", nowIso()));
+    const results = await env.DB.batch(statements);
+    return Number(results[0]?.meta?.changes ?? 0) === 1;
   } catch (error) {
     console.error("releasePruneLease failed", truncateMessage(error));
     return false;
@@ -310,6 +322,16 @@ export function planBackgroundTasks(input: { pruneCalled: boolean; pruneActive: 
   return {
     runFtsOrphans: !input.pruneCalled || !input.pruneActive || input.pruneDeletedThisRun === 0,
     runSearchBackfill: !input.pruneActive
+  };
+}
+
+// Run-local variant: suppression depends on whether THIS invocation pruned and
+// whether that prune ended active, never on the persisted flag, so yesterday's
+// active value cannot block backfill for a whole day.
+export function planWindowedBackgroundTasks(input: { pruneAttempted: boolean; pruneActive: boolean; pruneDeletedThisRun: number }): BackgroundPlan {
+  return {
+    runFtsOrphans: !input.pruneAttempted || !input.pruneActive || input.pruneDeletedThisRun === 0,
+    runSearchBackfill: !input.pruneAttempted || !input.pruneActive
   };
 }
 
@@ -371,7 +393,8 @@ export async function readCronState(env: Env, budget?: QueryBudget): Promise<Cro
       (SELECT value FROM sync_state WHERE key = ?) AS active_value,
       (SELECT value FROM sync_state WHERE key = ?) AS blocked_value,
       (SELECT value FROM sync_state WHERE key = ?) AS orphans_value,
-      (SELECT complete FROM search_index_state WHERE id = 1) AS search_complete`)
+      (SELECT complete FROM search_index_state WHERE id = 1) AS search_complete,
+      (SELECT value FROM sync_state WHERE key = 'first_sync_done') AS first_sync_done`)
     .bind(DB_PRUNE_INDEX_STATE_KEY, DB_PRUNE_INDEX_STATE_KEY, STATE_ACTIVE_KEY, STATE_BLOCKED_KEY, STATE_FTS_ORPHANS_PENDING)
     .first<{
       index_value: string | null;
@@ -380,13 +403,15 @@ export async function readCronState(env: Env, budget?: QueryBudget): Promise<Cro
       blocked_value: string | null;
       orphans_value: string | null;
       search_complete: number | null;
+      first_sync_done: string | null;
     }>();
   return {
     indexState: decodeIndexSnapshot(row?.index_value ?? null, row?.index_updated_at ?? null, row?.index_value !== null && row?.index_value !== undefined),
     pruneActive: row?.active_value === "1",
     blockedFull: row?.blocked_value === "1",
     ftsOrphansPending: row?.orphans_value === "1",
-    searchComplete: Number(row?.search_complete) === 1 ? 1 : 0
+    searchComplete: Number(row?.search_complete) === 1 ? 1 : 0,
+    firstSyncDone: row?.first_sync_done !== null && row?.first_sync_done !== undefined
   };
 }
 
@@ -996,6 +1021,25 @@ export async function readPruneState(env: Env, budget?: QueryBudget): Promise<Pr
 }
 
 /**
+ * Post-prune background snapshot in exactly one query: the three sync_state
+ * flags the background chain gates on, decoded with the same "1" semantics as
+ * readCronState. Callers read it after release so the persisted final active
+ * flag, not an in-memory guess, decides suppression.
+ */
+export async function readPostPruneBackgroundState(env: Env): Promise<{ active: boolean; blockedFull: boolean; ftsOrphansPending: boolean }> {
+  const result = await env.DB.prepare("SELECT key, value FROM sync_state WHERE key IN (?, ?, ?)")
+    .bind(STATE_ACTIVE_KEY, STATE_BLOCKED_KEY, STATE_FTS_ORPHANS_PENDING)
+    .all<{ key: string; value: string }>();
+  const rows = result.results ?? [];
+  const isFlagSet = (key: string): boolean => rows.some((row: { key: string; value: string }) => row.key === key && row.value === "1");
+  return {
+    active: isFlagSet(STATE_ACTIVE_KEY),
+    blockedFull: isFlagSet(STATE_BLOCKED_KEY),
+    ftsOrphansPending: isFlagSet(STATE_FTS_ORPHANS_PENDING)
+  };
+}
+
+/**
  * Sizes the D1 database and deletes the oldest eligible posts until the size
  * falls below the hysteresis target or the daily/run/page limits are reached.
  * Never throws: failures are recorded in sync_state.db_prune_last_error.
@@ -1237,14 +1281,23 @@ export async function pruneOldPostsBySize(env: Env, options: PruneGateOptions = 
     let exhaustedChunks = true;
     let degraded = false;
     let scanPages = 0;
+    const refreshLease = options.refreshLease;
+    const batchQueryReserve = refreshLease ? DB_PRUNE_BATCH_QUERY_RESERVE + 1 : DB_PRUNE_BATCH_QUERY_RESERVE;
     while (scanPages < DB_PRUNE_MAX_SCAN_PAGES && deletedThisRun < DB_PRUNE_RUN_MAX_POSTS) {
       if (!isPruneWindow(clock()) || !indexVerified) {
         active = sizeBytes > targetBytes;
         exhaustedChunks = false;
         break;
       }
-      if (!headroom(DB_PRUNE_BATCH_QUERY_RESERVE)) {
+      if (!headroom(batchQueryReserve)) {
         lastError = "query headroom insufficient for next prune batch";
+        active = sizeBytes > targetBytes;
+        exhaustedChunks = false;
+        break;
+      }
+      if (refreshLease && !(await refreshLease())) {
+        lastError = "prune lease lost";
+        console.error(lastError);
         active = sizeBytes > targetBytes;
         exhaustedChunks = false;
         break;

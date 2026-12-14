@@ -1,0 +1,51 @@
+{
+  "name": "prune-window boundary and windowed background plan",
+  "module": "prune",
+  "export": "isPruneWindow",
+  "cases": [
+    {
+      "name": "23:29:59.999 is outside the window",
+      "args": [{ "$date": "2026-12-14T23:29:59.999Z" }],
+      "expect": false
+    },
+    {
+      "name": "23:30:00.000 opens the window",
+      "args": [{ "$date": "2026-12-14T23:30:00.000Z" }],
+      "expect": true
+    },
+    {
+      "name": "23:59:59.999 is still inside the window",
+      "args": [{ "$date": "2026-12-14T23:59:59.999Z" }],
+      "expect": true
+    },
+    {
+      "name": "00:00:00.000 closes the window",
+      "args": [{ "$date": "2026-12-15T00:00:00.000Z" }],
+      "expect": false
+    },
+    {
+      "name": "no prune attempted allows both background tasks",
+      "export": "planWindowedBackgroundTasks",
+      "args": [{ "pruneAttempted": false, "pruneActive": false, "pruneDeletedThisRun": 0 }],
+      "expect": { "runFtsOrphans": true, "runSearchBackfill": true }
+    },
+    {
+      "name": "active prune with deletions suppresses both background tasks",
+      "export": "planWindowedBackgroundTasks",
+      "args": [{ "pruneAttempted": true, "pruneActive": true, "pruneDeletedThisRun": 5 }],
+      "expect": { "runFtsOrphans": false, "runSearchBackfill": false }
+    },
+    {
+      "name": "active prune with zero deletions still allows FTS orphan cleanup",
+      "export": "planWindowedBackgroundTasks",
+      "args": [{ "pruneAttempted": true, "pruneActive": true, "pruneDeletedThisRun": 0 }],
+      "expect": { "runFtsOrphans": true, "runSearchBackfill": false }
+    },
+    {
+      "name": "non-active prune allows both background tasks",
+      "export": "planWindowedBackgroundTasks",
+      "args": [{ "pruneAttempted": true, "pruneActive": false, "pruneDeletedThisRun": 0 }],
+      "expect": { "runFtsOrphans": true, "runSearchBackfill": true }
+    }
+  ]
+}

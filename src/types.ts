@@ -154,6 +154,12 @@ export interface CronTimingSnapshot {
     processSubscriptionsMs: number;
     cleanupOldDataMs: number;
     totalMs: number;
+    mergedPreflightMs?: number;
+    windowOpen?: boolean;
+    pruneAttempted?: boolean;
+    pruneWindowSkipped?: boolean;
+    pruneSkipReason?: string;
+    pruneLeaseMs?: number;
     notifications?: {
       attempts: number;
       matches: number;
