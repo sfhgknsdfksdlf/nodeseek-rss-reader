@@ -1,0 +1,57 @@
+{
+  "name": "prune.shouldSkipPruneBelowThreshold admission guard",
+  "module": "prune",
+  "export": "shouldSkipPruneBelowThreshold",
+  "cases": [
+    {
+      "name": "below free limit without stale flags skips prune",
+      "args": [{ "sizeBytes": 281000000, "limitBytes": 480000000, "pruneActive": false, "blockedFull": false }],
+      "expect": true
+    },
+    {
+      "name": "one byte below the limit still skips",
+      "args": [{ "sizeBytes": 479999999, "limitBytes": 480000000, "pruneActive": false, "blockedFull": false }],
+      "expect": true
+    },
+    {
+      "name": "exactly at the limit enters prune",
+      "args": [{ "sizeBytes": 480000000, "limitBytes": 480000000, "pruneActive": false, "blockedFull": false }],
+      "expect": false
+    },
+    {
+      "name": "above the limit enters prune",
+      "args": [{ "sizeBytes": 500000000, "limitBytes": 480000000, "pruneActive": false, "blockedFull": false }],
+      "expect": false
+    },
+    {
+      "name": "paid plan below its limit skips",
+      "args": [{ "sizeBytes": 9000000000, "limitBytes": 9850000000, "pruneActive": false, "blockedFull": false }],
+      "expect": true
+    },
+    {
+      "name": "missing size does not skip",
+      "args": [{ "sizeBytes": null, "limitBytes": 480000000, "pruneActive": false, "blockedFull": false }],
+      "expect": false
+    },
+    {
+      "name": "non-finite size does not skip",
+      "args": [{ "sizeBytes": { "$nan": true }, "limitBytes": 480000000, "pruneActive": false, "blockedFull": false }],
+      "expect": false
+    },
+    {
+      "name": "negative size does not skip",
+      "args": [{ "sizeBytes": -1, "limitBytes": 480000000, "pruneActive": false, "blockedFull": false }],
+      "expect": false
+    },
+    {
+      "name": "stale active flag keeps the original prune flow",
+      "args": [{ "sizeBytes": 281000000, "limitBytes": 480000000, "pruneActive": true, "blockedFull": false }],
+      "expect": false
+    },
+    {
+      "name": "stale blocked flag keeps the original prune flow",
+      "args": [{ "sizeBytes": 281000000, "limitBytes": 480000000, "pruneActive": false, "blockedFull": true }],
+      "expect": false
+    }
+  ]
+}

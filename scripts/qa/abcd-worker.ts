@@ -89,6 +89,7 @@ interface RoundParams {
   // QA-only override for the `SELECT 1` size probe, so the windowed prune can
   // run against the small local database without seeding hundreds of MB.
   fakeSizeBytes?: number;
+  qaScheduledTime?: number;
 }
 
 interface SpanAttribute {
@@ -198,6 +199,10 @@ interface StatementMeta {
 
 const QA_MARKER_KEY = "qa_marker";
 const DRAIN_WAVE_LIMIT = 50;
+// QA runs default the timing-sampling seam to a minute divisible by 50 so
+// existing timing scenarios stay deterministic; tests can override it with the
+// scheduledTime begin parameter.
+const QA_DEFAULT_SCHEDULED_TIME = 50 * 60 * 1000;
 
 const V1_CUT_BYTES: Partial<Record<AbcdCut, number>> = { A: 0, B: 1, C: 2, D: 3 };
 const V2_CUT_BYTES: Record<AbcdCut, number> = { A: 0, B: 1, C2: 2, C: 3, D: 4, D_no_fts: 5 };
@@ -950,17 +955,24 @@ async function seedDefault(
   db: D1Database,
   firstSyncDone: boolean,
   cleanupDue = false,
-  resetCursor = false
+  resetCursor = false,
+  releasedGuid: string | null = null
 ): Promise<void> {
   const now = new Date().toISOString();
   const cleanupStamp = cleanupDue ? new Date(Date.now() - 2 * 86400 * 1000).toISOString() : now;
   const statements: D1PreparedStatement[] = [
-    firstSyncDone
-      ? syncStateUpsertStatement(db, "first_sync_done", "1", now)
-      : db
-          .prepare(
+    ...(firstSyncDone
+      ? [
+          syncStateUpsertStatement(db, "first_sync_done", "1", now),
+          db.prepare(
+            "DELETE FROM sync_state WHERE key IN ('first_sync_guids','first_sync_started_at','first_sync_incomplete')"
+          )
+        ]
+      : [
+          db.prepare(
             "DELETE FROM sync_state WHERE key IN ('first_sync_done','first_sync_guids','first_sync_started_at','first_sync_incomplete')"
-          ),
+          )
+        ]),
     syncStateUpsertStatement(db, "db_prune_index_state", "2", now),
     syncStateUpsertStatement(db, "last_cleanup_at", cleanupStamp, now),
     db
@@ -981,6 +993,15 @@ async function seedDefault(
       : [])
   ];
   await db.batch(statements);
+  if (firstSyncDone && releasedGuid) {
+    const detail = JSON.stringify({
+      reason: "timeout_released",
+      startedAt: now,
+      releasedAt: now,
+      missingGuids: [releasedGuid]
+    });
+    await upsertSyncState(db, "first_sync_incomplete", detail);
+  }
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_read_states_post_id ON read_states(post_id)").run();
 }
 
@@ -1092,6 +1113,14 @@ async function beginRound(url: URL, env: QaEnv): Promise<Response> {
   if (clockParsed.error) return badRequest(clockParsed.error);
   const sizeParsed = parseFakeSize(url);
   if (sizeParsed.error) return badRequest(sizeParsed.error);
+  const scheduledTimeRaw = url.searchParams.get("scheduledTime");
+  let qaScheduledTime: number | undefined;
+  if (scheduledTimeRaw !== null && scheduledTimeRaw !== "") {
+    if (!/^\d+$/.test(scheduledTimeRaw)) return badRequest("scheduledTime must be a non-negative integer");
+    const parsed = Number(scheduledTimeRaw);
+    if (!Number.isSafeInteger(parsed)) return badRequest("scheduledTime is out of range");
+    qaScheduledTime = parsed;
+  }
   const ingestMode = env.INGEST_MODE === "queue" ? "queue" : "inline";
   const version = getAbcdVersion(ingestMode, env.ABCD_EXPERIMENT);
   const queueTag = getAbcdQueueObservationTag(ingestMode, env.ABCD_EXPERIMENT);
@@ -1125,12 +1154,14 @@ async function beginRound(url: URL, env: QaEnv): Promise<Response> {
     randomValue,
     clockIso: clockParsed.clockIso,
     clockMode: clockParsed.clockMode,
-    fakeSizeBytes: sizeParsed.fakeSizeBytes
+    fakeSizeBytes: sizeParsed.fakeSizeBytes,
+    qaScheduledTime
   };
   const clockEcho = {
     clock: clockParsed.clockIso ?? null,
     clockMode: clockParsed.clockMode ?? null,
-    fakeSize: sizeParsed.fakeSizeBytes ?? null
+    fakeSize: sizeParsed.fakeSizeBytes ?? null,
+    scheduledTime: qaScheduledTime ?? null
   };
   if (off) {
     if (cutRaw !== null) return badRequest("cut is mutually exclusive with off=1");
@@ -1270,6 +1301,12 @@ async function seedRoute(url: URL, env: QaEnv): Promise<Response> {
   if (resetCursorRaw !== null && resetCursorRaw !== "" && resetCursorRaw !== "0" && resetCursorRaw !== "1") {
     return badRequest("resetCursor must be 1, 0, or absent");
   }
+  const releasedGuidRaw = url.searchParams.get("releasedGuid");
+  let releasedGuid: string | null = null;
+  if (releasedGuidRaw !== null && releasedGuidRaw !== "") {
+    if (releasedGuidRaw.length > 200) return badRequest("releasedGuid must be at most 200 chars");
+    releasedGuid = releasedGuidRaw;
+  }
   const db = requireDb(env);
   if (mode === "empty") {
     await seedEmpty(db);
@@ -1289,9 +1326,15 @@ async function seedRoute(url: URL, env: QaEnv): Promise<Response> {
       syncStateUpsertStatement(db, "first_sync_started_at", "0", now)
     ]);
   } else {
-    await seedDefault(db, mode === "default", cleanupRaw === "1", resetCursorRaw === "1");
+    await seedDefault(db, mode === "default", cleanupRaw === "1", resetCursorRaw === "1", releasedGuid);
   }
-  return jsonResponse({ ok: true, mode, cleanupDue: cleanupRaw === "1", resetCursor: resetCursorRaw === "1" });
+  return jsonResponse({
+    ok: true,
+    mode,
+    cleanupDue: cleanupRaw === "1",
+    resetCursor: resetCursorRaw === "1",
+    releasedGuid
+  });
 }
 
 // Every prune-scoped sync_state key, so a window scenario starts from a known
@@ -2081,7 +2124,11 @@ export default {
     }
     try {
       try {
-        await runScheduled(event, roundEnv, fakeCtx, options);
+        const eventForRun = {
+          cron: event.cron,
+          scheduledTime: round.qaScheduledTime ?? QA_DEFAULT_SCHEDULED_TIME
+        } as unknown as ScheduledEvent;
+        await runScheduled(eventForRun, roundEnv, fakeCtx, options);
       } catch (error) {
         handlerError = toError(error);
       }

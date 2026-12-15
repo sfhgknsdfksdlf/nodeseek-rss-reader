@@ -249,6 +249,7 @@ export async function processNotifications(
   compileMs: number;
   matchMs: number;
   cursor: NotificationCursor;
+  externalFailure: boolean;
 }> {
   const compileTimings = { compileMs: 0 };
   let matchMs = 0;
@@ -270,7 +271,7 @@ export async function processNotifications(
     stage?.("first_cursor_init");
     const bootstrapCursor: NotificationCursor = { postId: maxPostId + 1, subscriptionId: 0, channel: "" };
     await persistNotificationCursor(env, bootstrapCursor, budget, stage);
-    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: bootstrapCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: bootstrapCursor };
+    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: bootstrapCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: bootstrapCursor, externalFailure: false };
   }
 
   const storedCursor: NotificationCursor = {
@@ -286,17 +287,17 @@ export async function processNotifications(
     if (storedCursor.postId < catchupTarget) {
       const advancedCursor: NotificationCursor = { postId: catchupTarget, subscriptionId: 0, channel: "" };
       await persistNotificationCursor(env, advancedCursor, budget, stage);
-      return { attempts: 0, matches: 0, skipped: 0, cursorPostId: advancedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: advancedCursor };
+      return { attempts: 0, matches: 0, skipped: 0, cursorPostId: advancedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: advancedCursor, externalFailure: false };
     }
     if (legacyAdjusted) {
       await persistNotificationCursor(env, storedCursor, budget, stage);
     }
-    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor };
+    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor, externalFailure: false };
   }
 
   if (storedCursor.postId > maxPostId) {
     stage?.("no_sub_or_caught_up");
-    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor };
+    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor, externalFailure: false };
   }
 
   stage?.("posts_subs_read");
@@ -307,7 +308,7 @@ export async function processNotifications(
     ).bind(storedCursor.postId, maxPostId)
   );
   if (!posts.length) {
-    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor };
+    return { attempts: 0, matches: 0, skipped: 0, cursorPostId: storedCursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor: storedCursor, externalFailure: false };
   }
 
   stage?.("pushlog_dedupe");
@@ -322,6 +323,7 @@ export async function processNotifications(
   let attempts = 0;
   let matches = 0;
   let skipped = 0;
+  let externalFailure = false;
   let matchUnits = 0;
   let cursorDirty = false;
   let cachedSettings: RuntimeSettings | null = null;
@@ -455,7 +457,10 @@ export async function processNotifications(
 
         // The external failure happened before the log write. Mark it now so a
         // failed diagnostic write cannot erase the fact that delivery failed.
-        if (result.status === "failed") stage?.("external_failure");
+        if (result.status === "failed") {
+          externalFailure = true;
+          stage?.("external_failure");
+        }
         stage?.("pushlog_write");
         await recordPushLog(env, subRow.user_id, subRow.id, postRow.guid, channel, result.status, result.error);
         pushStatuses.set(key, result.status);
@@ -489,7 +494,7 @@ export async function processNotifications(
       await persistNotificationCursor(env, cursor, budget, stage);
     }
   }
-  return { attempts, matches, skipped, cursorPostId: cursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor };
+  return { attempts, matches, skipped, cursorPostId: cursor.postId, compileMs: compileTimings.compileMs, matchMs, cursor, externalFailure };
 }
 
 export async function createSubscription(request: Request, env: Env, user: User): Promise<Response> {

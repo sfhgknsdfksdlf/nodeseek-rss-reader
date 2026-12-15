@@ -390,11 +390,17 @@ export async function sendMessages(env: Env, messages: IngestMessageV1[], stage?
   }
 }
 
-export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; stage?: AbcdStageFn }): Promise<SafeRssSyncResult> {
+export interface FirstSyncHint {
+  done: true;
+  releasedGuids: string[];
+}
+
+export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; stage?: AbcdStageFn; firstSyncHint?: FirstSyncHint }): Promise<SafeRssSyncResult> {
   const startedAt = Date.now();
   const rssUrl = env.RSS_URL || DEFAULT_RSS_URL;
   const maxNewPosts = options?.maxNewPosts ?? null;
   const stage = options?.stage;
+  const firstSyncHint = options?.firstSyncHint;
   try {
     if (!env.INGEST_QUEUE) throw new Error("INGEST_QUEUE binding is missing; INGEST_MODE=queue requires a Queue producer");
     stage?.("fetch");
@@ -408,7 +414,9 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
     stage?.("unique_feed");
     const feedGuids = uniqueGuids(guids);
     stage?.("first_state");
-    const firstState = await loadFirstSyncState(env);
+    const firstState: FirstSyncState = firstSyncHint?.done
+      ? { done: true, guids: [], startedAt: null, releasedGuids: uniqueGuids(firstSyncHint.releasedGuids) }
+      : await loadFirstSyncState(env);
     // During bootstrap the probe also covers persisted snapshot GUIDs that have
     // already rolled out of the feed; otherwise completion could never be seen.
     const probeGuids = firstState.done ? feedGuids : uniqueGuids(feedGuids, firstState.guids);

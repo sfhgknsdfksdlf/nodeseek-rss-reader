@@ -38,10 +38,27 @@ export function shouldEmitRunLog(outcome: string, random: number, measureSuccess
   return measureSuccess || random < 0.05;
 }
 
-// Cron timing snapshots are one D1 write each, so a healthy cron only samples
-// 1 in 10 runs; a failed run (RSS sync or notifications) is always recorded.
-export function shouldRecordCronTiming(force: boolean, random: number): boolean {
-  return force || random < 0.1;
+// Cron timing snapshots are one D1 write each: healthy crons sample
+// deterministically once per 50 minute-based triggers; failures and retries are
+// always recorded.
+export const CRON_TIMING_SAMPLE_INTERVAL = 50;
+
+export function shouldRecordCronTiming(force: boolean, scheduledTime: number): boolean {
+  if (force) return true;
+  if (!Number.isFinite(scheduledTime)) return false;
+  return Math.floor(scheduledTime / 60000) % CRON_TIMING_SAMPLE_INTERVAL === 0;
+}
+
+export interface CronTimingForceInput {
+  ok: boolean;
+  notificationsOk: boolean;
+  notificationExternalFailure: boolean;
+  strategy?: string;
+  fetchRetryStrategyMs?: number;
+}
+
+export function shouldForceCronTiming(input: CronTimingForceInput): boolean {
+  return !input.ok || !input.notificationsOk || input.notificationExternalFailure || input.strategy === "browser";
 }
 
 export function emitRunLog(ctx: RunContext, outcome: string, failureStage?: string | null): void {

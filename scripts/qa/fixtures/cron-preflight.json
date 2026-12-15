@@ -27,6 +27,9 @@
         "ftsOrphansPending": false,
         "searchComplete": 0,
         "firstSyncDone": false,
+        "firstSyncDoneValue": null,
+        "firstSyncIncomplete": null,
+        "lastCleanupAt": null,
         "settings": { "paidPlan": false, "limitMb": 480 },
         "sizeBytes": 123
       }
@@ -47,6 +50,9 @@
         "ftsOrphansPending": false,
         "searchComplete": 0,
         "firstSyncDone": false,
+        "firstSyncDoneValue": null,
+        "firstSyncIncomplete": null,
+        "lastCleanupAt": null,
         "settings": { "paidPlan": false, "limitMb": 480 },
         "sizeBytes": null
       }
@@ -78,6 +84,9 @@
         "ftsOrphansPending": true,
         "searchComplete": 1,
         "firstSyncDone": true,
+        "firstSyncDoneValue": "1",
+        "firstSyncIncomplete": null,
+        "lastCleanupAt": null,
         "settings": { "paidPlan": true, "limitMb": 600 },
         "sizeBytes": 500000000
       }
@@ -106,6 +115,9 @@
         "ftsOrphansPending": false,
         "searchComplete": 0,
         "firstSyncDone": true,
+        "firstSyncDoneValue": "0",
+        "firstSyncIncomplete": null,
+        "lastCleanupAt": null,
         "settings": { "paidPlan": false, "limitMb": 480 },
         "sizeBytes": 0
       }
@@ -134,6 +146,9 @@
         "ftsOrphansPending": false,
         "searchComplete": 0,
         "firstSyncDone": false,
+        "firstSyncDoneValue": null,
+        "firstSyncIncomplete": null,
+        "lastCleanupAt": null,
         "settings": { "paidPlan": false, "limitMb": 700 },
         "sizeBytes": 1000
       }
@@ -162,6 +177,9 @@
         "ftsOrphansPending": false,
         "searchComplete": 0,
         "firstSyncDone": false,
+        "firstSyncDoneValue": null,
+        "firstSyncIncomplete": null,
+        "lastCleanupAt": null,
         "settings": { "paidPlan": false, "limitMb": 480 },
         "sizeBytes": null
       }
@@ -190,8 +208,44 @@
         "ftsOrphansPending": false,
         "searchComplete": 0,
         "firstSyncDone": false,
+        "firstSyncDoneValue": null,
+        "firstSyncIncomplete": null,
+        "lastCleanupAt": null,
         "settings": { "paidPlan": false, "limitMb": 480 },
         "sizeBytes": null
+      }
+    },
+    {
+      "name": "raw first_sync_done, timeout-release audit, and last_cleanup_at are preserved",
+      "args": [
+        {
+          "stateRow": {
+            "index_value": "2",
+            "index_updated_at": "2026-12-15T00:00:00.000Z",
+            "active_value": null,
+            "blocked_value": null,
+            "orphans_value": null,
+            "search_complete": 1,
+            "first_sync_done": "1",
+            "first_sync_incomplete": "{\"reason\":\"timeout_released\",\"startedAt\":\"2026-12-15T00:00:00.000Z\",\"releasedAt\":\"2026-12-15T00:10:00.000Z\",\"missingGuids\":[\"old-guid\"]}",
+            "last_cleanup_at": "2026-12-15T00:00:00.000Z"
+          },
+          "settingsRows": [],
+          "sizeAfter": 100
+        }
+      ],
+      "expect": {
+        "indexState": { "value": "2", "raw": "2", "updatedAt": "2026-12-15T00:00:00.000Z", "present": true, "invalid": false },
+        "pruneActive": false,
+        "blockedFull": false,
+        "ftsOrphansPending": false,
+        "searchComplete": 1,
+        "firstSyncDone": true,
+        "firstSyncDoneValue": "1",
+        "firstSyncIncomplete": "{\"reason\":\"timeout_released\",\"startedAt\":\"2026-12-15T00:00:00.000Z\",\"releasedAt\":\"2026-12-15T00:10:00.000Z\",\"missingGuids\":[\"old-guid\"]}",
+        "lastCleanupAt": "2026-12-15T00:00:00.000Z",
+        "settings": { "paidPlan": false, "limitMb": 480 },
+        "sizeBytes": 100
       }
     }
   ]

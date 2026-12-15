@@ -1,26 +1,154 @@
 {
-  "name": "observability.shouldRecordCronTiming truth table",
+  "name": "observability.shouldRecordCronTiming deterministic 1/50 truth table",
   "module": "observability",
   "export": "shouldRecordCronTiming",
   "cases": [
     {
-      "name": "samples a successful run below the 1/10 threshold",
-      "args": [false, 0.09],
+      "name": "samples a healthy run on a minute divisible by 50",
+      "args": [
+        false,
+        3000000
+      ],
       "expect": true
     },
     {
-      "name": "does not sample a successful run at exactly 0.10",
-      "args": [false, 0.1],
+      "name": "samples a healthy run later in the same sampled minute",
+      "args": [
+        false,
+        3030000
+      ],
+      "expect": true
+    },
+    {
+      "name": "does not sample a healthy run on the next minute",
+      "args": [
+        false,
+        3060000
+      ],
       "expect": false
     },
     {
-      "name": "does not sample a successful run above the threshold",
-      "args": [false, 0.99],
+      "name": "does not sample the minute before a sampled minute",
+      "args": [
+        false,
+        2940000
+      ],
       "expect": false
     },
     {
-      "name": "always records a forced (failed) run",
-      "args": [true, 0.99],
+      "name": "always records a forced (failed or retried) run on a non-sampled minute",
+      "args": [
+        true,
+        3060000
+      ],
+      "expect": true
+    },
+    {
+      "name": "does not sample a non-finite scheduledTime",
+      "args": [
+        false,
+        {
+          "$nan": true
+        }
+      ],
+      "expect": false
+    },
+    {
+      "name": "healthy rss pull with zero elapsed time is not forced",
+      "export": "shouldForceCronTiming",
+      "args": [
+        {
+          "ok": true,
+          "notificationsOk": true,
+          "notificationExternalFailure": false,
+          "strategy": "rss",
+          "fetchRetryStrategyMs": 0
+        }
+      ],
+      "expect": false
+    },
+    {
+      "name": "healthy rss pull with positive retry timing is still not forced",
+      "export": "shouldForceCronTiming",
+      "args": [
+        {
+          "ok": true,
+          "notificationsOk": true,
+          "notificationExternalFailure": false,
+          "strategy": "rss",
+          "fetchRetryStrategyMs": 123
+        }
+      ],
+      "expect": false
+    },
+    {
+      "name": "browser retry success forces timing even when fetchRetryStrategyMs is 0",
+      "export": "shouldForceCronTiming",
+      "args": [
+        {
+          "ok": true,
+          "notificationsOk": true,
+          "notificationExternalFailure": false,
+          "strategy": "browser",
+          "fetchRetryStrategyMs": 0
+        }
+      ],
+      "expect": true
+    },
+    {
+      "name": "browser retry success forces timing with positive fetchRetryStrategyMs",
+      "export": "shouldForceCronTiming",
+      "args": [
+        {
+          "ok": true,
+          "notificationsOk": true,
+          "notificationExternalFailure": false,
+          "strategy": "browser",
+          "fetchRetryStrategyMs": 456
+        }
+      ],
+      "expect": true
+    },
+    {
+      "name": "failed sync forces timing",
+      "export": "shouldForceCronTiming",
+      "args": [
+        {
+          "ok": false,
+          "notificationsOk": true,
+          "notificationExternalFailure": false,
+          "strategy": "browser",
+          "fetchRetryStrategyMs": 0
+        }
+      ],
+      "expect": true
+    },
+    {
+      "name": "notification processing failure forces timing",
+      "export": "shouldForceCronTiming",
+      "args": [
+        {
+          "ok": true,
+          "notificationsOk": false,
+          "notificationExternalFailure": false,
+          "strategy": "rss",
+          "fetchRetryStrategyMs": 0
+        }
+      ],
+      "expect": true
+    },
+    {
+      "name": "notification external provider failure forces timing",
+      "export": "shouldForceCronTiming",
+      "args": [
+        {
+          "ok": true,
+          "notificationsOk": true,
+          "notificationExternalFailure": true,
+          "strategy": "rss",
+          "fetchRetryStrategyMs": 0
+        }
+      ],
       "expect": true
     }
   ]

@@ -7,10 +7,27 @@ function cutoff(days: number): string {
   return new Date(Date.now() - days * 86400 * 1000).toISOString();
 }
 
-export async function cleanupOldData(env: Env, stage?: AbcdStageFn): Promise<void> {
+export interface CleanupOptions {
+  lastCleanupAt?: string | null;
+}
+
+// Mirrors the original gate: an absent or unparseable timestamp is due; a
+// timestamp less than 24h old skips cleanup. Passing the preflight value avoids
+// the gate SELECT while preserving the exact comparison.
+export function isCleanupDue(lastCleanupAt: string | null | undefined, now: number): boolean {
+  if (!lastCleanupAt) return true;
+  const lastMs = new Date(lastCleanupAt).getTime();
+  if (!Number.isFinite(lastMs)) return true;
+  return now - lastMs >= 86400 * 1000;
+}
+
+export async function cleanupOldData(env: Env, stage?: AbcdStageFn, options?: CleanupOptions): Promise<void> {
   stage?.("cleanup_gate");
-  const last = await one<{ value: string }>(env.DB.prepare("SELECT value FROM sync_state WHERE key = 'last_cleanup_at'"));
-  if (last?.value && Date.now() - new Date(last.value).getTime() < 86400 * 1000) return;
+  const preloadedLastCleanupAt = options?.lastCleanupAt !== undefined ? options.lastCleanupAt : undefined;
+  const lastCleanupAt = preloadedLastCleanupAt !== undefined
+    ? preloadedLastCleanupAt
+    : (await one<{ value: string }>(env.DB.prepare("SELECT value FROM sync_state WHERE key = 'last_cleanup_at'")))?.value ?? null;
+  if (!isCleanupDue(lastCleanupAt, Date.now())) return;
   stage?.("cleanup_settings");
   const settings = await runtimeSettings(env);
   const readCutoff = cutoff(settings.readStateRetentionDays);

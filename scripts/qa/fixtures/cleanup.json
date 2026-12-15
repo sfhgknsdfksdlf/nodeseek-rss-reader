@@ -1,0 +1,42 @@
+{
+  "name": "cleanup.isCleanupDue 24h gate semantics",
+  "module": "cleanup",
+  "export": "isCleanupDue",
+  "cases": [
+    {
+      "name": "missing timestamp is due",
+      "args": [null, 1797336000000],
+      "expect": true
+    },
+    {
+      "name": "empty timestamp is due",
+      "args": ["", 1797336000000],
+      "expect": true
+    },
+    {
+      "name": "unparseable timestamp is due",
+      "args": ["not-a-date", 1797336000000],
+      "expect": true
+    },
+    {
+      "name": "one millisecond short of 24h is not due",
+      "args": ["2026-12-14T12:00:00.001Z", 1797336000000],
+      "expect": false
+    },
+    {
+      "name": "exactly 24h old is due",
+      "args": ["2026-12-14T12:00:00.000Z", 1797336000000],
+      "expect": true
+    },
+    {
+      "name": "older than 24h is due",
+      "args": ["2026-12-14T11:00:00.000Z", 1797336000000],
+      "expect": true
+    },
+    {
+      "name": "future timestamp is not due",
+      "args": ["2026-12-15T12:01:00.000Z", 1797336000000],
+      "expect": false
+    }
+  ]
+}

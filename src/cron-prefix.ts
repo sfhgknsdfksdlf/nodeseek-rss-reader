@@ -9,8 +9,9 @@ export const SYNC_STATE_QUERY_CEILING = 2;
 // exactly one record + retry-pending diagnostic pair, so this is a true bound.
 export const SEARCH_INDEX_FAILURE_QUERY_CEILING = 2;
 export const FIRST_SYNC_CURSOR_QUERY_CEILING = 2;
-// 1 last_cleanup_at read + 1 batched settings read + 5 retention deletes +
-// 1 final sync_state batch.
+// Ceiling: 1 last_cleanup_at read + 1 batched settings read + 5 retention
+// deletes + 1 final sync_state batch. The merged-preflight path skips the gate
+// read, but the ceiling keeps room for the fallback and direct-call paths.
 export const CLEANUP_QUERY_CEILING = 8;
 export const CRON_TIMING_QUERY_CEILING = 1;
 // A failed sync may have completed most insert/index work before throwing, and

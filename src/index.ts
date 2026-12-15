@@ -1,4 +1,5 @@
 import { accountInfo, currentUser, login, logout, newTelegramBindCode, register, updateEmail, updateTelegram } from "./auth";
+import { parseTimeoutReleaseGuids } from "./first-sync";
 import { cleanupOldData } from "./cleanup";
 import { runMaintenanceCron } from "./cron-maintenance";
 import { runNotificationCron } from "./cron-notify";
@@ -7,12 +8,12 @@ import type { CronPreflight } from "./cron-preflight";
 import { PREFLIGHT_QUERY_CEILING, estimatePrefixQueries } from "./cron-prefix";
 import { resolveCronRole } from "./cron-role";
 import { all, json, readJson } from "./db";
-import { DailyWriteQuotaExhaustedError, DB_PRUNE_BACKGROUND_QUERY_RESERVE, DB_PRUNE_CLAIM_QUERY_RESERVE, DB_PRUNE_DAILY_CAP, DB_PRUNE_DEFAULT_LIMIT_MB, DB_PRUNE_PRUNE_QUERY_RESERVE, D1_FIVE_POST_MARGIN_MB, D1_FREE_MAX_CAPACITY_MB, D1_PAID_MAX_CAPACITY_MB, acquirePruneLease, buildAndVerifyReadStatesIndex, canClaimIndexBuild, claimIndexBuild, cleanupFtsOrphans, decodeIndexSnapshot, decideMaxNewPosts, isDailyWriteQuotaError, isPruneWindow, planWindowedBackgroundTasks, pruneOldPostsBySize, pruneThresholds, readCronState, readDatabaseSizeBytes, readPostPruneBackgroundState, readPruneSettings, recoverIndexState, refreshPruneLease, releasePruneLease, runIsolated, isIndexDay, claimAbortsNormalWork } from "./prune";
+import { DailyWriteQuotaExhaustedError, DB_PRUNE_BACKGROUND_QUERY_RESERVE, DB_PRUNE_CLAIM_QUERY_RESERVE, DB_PRUNE_DAILY_CAP, DB_PRUNE_DEFAULT_LIMIT_MB, DB_PRUNE_PRUNE_QUERY_RESERVE, D1_FIVE_POST_MARGIN_MB, D1_FREE_MAX_CAPACITY_MB, D1_PAID_MAX_CAPACITY_MB, acquirePruneLease, buildAndVerifyReadStatesIndex, canClaimIndexBuild, claimIndexBuild, cleanupFtsOrphans, decodeIndexSnapshot, decideMaxNewPosts, isDailyWriteQuotaError, isPruneWindow, planWindowedBackgroundTasks, pruneOldPostsBySize, pruneThresholds, readCronState, readDatabaseSizeBytes, readPostPruneBackgroundState, readPruneSettings, recoverIndexState, refreshPruneLease, releasePruneLease, runIsolated, isIndexDay, claimAbortsNormalWork, shouldSkipPruneBelowThreshold } from "./prune";
 import { D1_QUERY_LIMIT, DB_PRUNE_FINAL_QUERY_RESERVE, budgetRemaining, consumeQuery, createQueryBudget, markDailyWriteQuotaExhausted } from "./query-budget";
 import type { CronStateSnapshot, PruneRunResult } from "./prune";
 import { queryPosts } from "./posts";
 import { renderHome } from "./render";
-import { createRunContext, emitRunLog, emitRunMeasureLog, noteFirstInIsolate, shouldRecordCronTiming } from "./observability";
+import { createRunContext, emitRunLog, emitRunMeasureLog, noteFirstInIsolate, shouldForceCronTiming, shouldRecordCronTiming } from "./observability";
 import type { RunFieldValue } from "./observability";
 import { createD1Metrics, createMeasuredDb, snapshotD1Metrics, withPhase } from "./d1-metrics";
 import type { D1Metrics } from "./d1-metrics";
@@ -723,6 +724,9 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
         ftsOrphansPending: state.ftsOrphansPending,
         searchComplete: state.searchComplete,
         firstSyncDone: state.firstSyncDone,
+        firstSyncDoneValue: null,
+        firstSyncIncomplete: null,
+        lastCleanupAt: null,
         settings,
         sizeBytes
       };
@@ -805,8 +809,15 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       }
       if (abcdCut === "D") abcdPath("D");
       else if (abcdCut === "D_no_fts") abcdPath("D_no_fts");
+      const firstSyncHint = preflightQueryCount === 1 && preflight.firstSyncDoneValue === "1"
+        ? { done: true as const, releasedGuids: parseTimeoutReleaseGuids(preflight.firstSyncIncomplete) }
+        : undefined;
       const result = ingestMode === "queue"
-        ? await enqueueRss(env, { ...(maxNewPosts === undefined ? {} : { maxNewPosts }), ...(abcdStage === undefined ? {} : { stage: abcdStage }) })
+        ? await enqueueRss(env, {
+          ...(maxNewPosts === undefined ? {} : { maxNewPosts }),
+          ...(firstSyncHint === undefined ? {} : { firstSyncHint }),
+          ...(abcdStage === undefined ? {} : { stage: abcdStage })
+        })
         : await withPhase(metrics, "sync", () => safeSyncRss(env, {
           maxNewPosts,
           searchComplete: preflight.searchComplete,
@@ -855,10 +866,12 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
 
       let notificationTimings = { totalMs: 0, compileMs: 0, matchMs: 0, attempts: 0, matches: 0, skipped: 0, cursorPostId: 0, cursorSubscriptionId: 0, cursorChannel: "" };
       let notificationsOk = true;
+      let notificationExternalFailure = false;
       if (!prefixOverCap && ingestMode === "inline" && result.ok && !result.firstSync) {
         const notificationsStartedAt = Date.now();
         try {
           const notifications = await withPhase(metrics, "notifications", () => processNotifications(env, budget, undefined, abcdStage));
+          notificationExternalFailure = notifications.externalFailure;
           notificationTimings = {
             totalMs: Date.now() - notificationsStartedAt,
             compileMs: notifications.compileMs,
@@ -924,7 +937,7 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       abcdStage?.("cleanup_gate");
       try {
         await withPhase(metrics, "cleanup", () => runIsolated("cleanupOldData", async () => {
-          await cleanupOldData(env, abcdStage);
+          await cleanupOldData(env, abcdStage, preflightQueryCount === 1 ? { lastCleanupAt: preflight.lastCleanupAt } : undefined);
         }));
       } catch (error) {
         if (isQuotaStop(error)) {
@@ -938,9 +951,15 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
 
       // Sampled before the timing write so the pre-prune snapshot can carry it.
       windowOpen = isPruneWindow(clock());
-      const forceTiming = !result.ok || !notificationsOk;
+      const forceTiming = shouldForceCronTiming({
+        ok: result.ok,
+        notificationsOk,
+        notificationExternalFailure,
+        strategy: result.strategy,
+        fetchRetryStrategyMs: result.timings?.fetchRetryStrategyMs
+      });
       abcdStage?.("timing_decision");
-      const timingChosen = shouldRecordCronTiming(forceTiming, Math.random());
+      const timingChosen = shouldRecordCronTiming(forceTiming, event.scheduledTime);
       abcdStage?.(timingChosen ? (forceTiming ? "timing_forced" : "timing_sampled") : "timing_not_written");
       if (timingChosen) {
         try {
@@ -980,7 +999,7 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
               ...(result.error ? { error: result.error } : {}),
               sampled: !forceTiming,
               forced: forceTiming,
-              sampleRate: 10
+              sampleRate: 2
             });
           }));
         } catch (error) {
@@ -995,7 +1014,14 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
 
       const state2 = !preflight.indexState.invalid && preflight.indexState.value === "2";
       pruneWindowSkipped = !prefixOverCap && settingsOk && state2 && !windowOpen;
-      const pruneAdmitted = !prefixOverCap && settingsOk && state2 && windowOpen && budgetRemaining(budget) >= DB_PRUNE_PRUNE_QUERY_RESERVE + 1;
+      const skipBelowThreshold = preflightQueryCount === 1 && settingsOk && state2 && windowOpen && shouldSkipPruneBelowThreshold({
+        sizeBytes: preflight.sizeBytes,
+        limitBytes: pruneThresholds(limitMb, paidPlan).limitBytes,
+        pruneActive: preflight.pruneActive,
+        blockedFull: preflight.blockedFull
+      });
+      const pruneBudgetAllowed = budgetRemaining(budget) >= DB_PRUNE_PRUNE_QUERY_RESERVE + 1;
+      const pruneAdmitted = !prefixOverCap && settingsOk && state2 && windowOpen && !skipBelowThreshold && pruneBudgetAllowed;
       abcdStage?.("prune_admit");
       let prune: PruneRunResult | null = null;
       if (pruneAdmitted) {
@@ -1140,7 +1166,7 @@ async function runScheduledInner(event: ScheduledEvent, env: Env, ctx: Execution
       measureSummary.inserted = result.inserted;
       measureSummary.indexFailureCount = result.timings?.indexFailureCount ?? 0;
       measureSummary.notificationAttempts = notificationTimings.attempts;
-      pruneSkipReason = pruneAttempted ? "" : leaseContended ? "lease_held" : !state2 ? "not_state_2" : !windowOpen ? "window_closed" : prefixOverCap ? "prefix_cap" : !settingsOk ? "settings" : budgetRemaining(budget) < DB_PRUNE_PRUNE_QUERY_RESERVE + 1 ? "budget" : "";
+      pruneSkipReason = pruneAttempted ? "" : leaseContended ? "lease_held" : !state2 ? "not_state_2" : !windowOpen ? "window_closed" : prefixOverCap ? "prefix_cap" : !settingsOk ? "settings" : !pruneBudgetAllowed ? "budget" : skipBelowThreshold ? "below_threshold" : "";
       if (measure && metrics) Object.assign(run.fields, cronMeasureFields(metrics, measureInput()));
       run.fields.windowOpen = windowOpen;
       run.fields.pruneAttempted = pruneAttempted;

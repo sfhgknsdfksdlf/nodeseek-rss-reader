@@ -160,6 +160,20 @@ export function decidePruneActivation(input: { sizeBytes: number; limitBytes: nu
   return input.active;
 }
 
+export interface PruneBelowThresholdInput {
+  sizeBytes: number | null;
+  limitBytes: number;
+  pruneActive: boolean;
+  blockedFull: boolean;
+}
+
+export function shouldSkipPruneBelowThreshold(input: PruneBelowThresholdInput): boolean {
+  if (input.sizeBytes === null || !Number.isFinite(input.sizeBytes) || input.sizeBytes < 0) return false;
+  if (!Number.isFinite(input.limitBytes) || input.limitBytes <= 0) return false;
+  if (input.sizeBytes >= input.limitBytes) return false;
+  return !input.pruneActive && !input.blockedFull;
+}
+
 /**
  * Feed-cap decision shared with the cron path in index.ts: cap new posts only
  * once the database is strictly above the plan's max capacity minus the 2MB

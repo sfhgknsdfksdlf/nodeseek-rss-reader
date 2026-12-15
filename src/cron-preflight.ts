@@ -13,6 +13,9 @@ export interface CronPreflight {
   ftsOrphansPending: boolean;
   searchComplete: number;
   firstSyncDone: boolean;
+  firstSyncDoneValue: string | null;
+  firstSyncIncomplete: string | null;
+  lastCleanupAt: string | null;
   settings: PruneSettings;
   sizeBytes: number | null;
 }
@@ -51,6 +54,9 @@ export function parseMergedPreflightRows(input: {
     ftsOrphansPending: row?.orphans_value === "1",
     searchComplete: Number(row?.search_complete) === 1 ? 1 : 0,
     firstSyncDone: rowPresent(row?.first_sync_done),
+    firstSyncDoneValue: indexValueOrNull(row?.first_sync_done),
+    firstSyncIncomplete: indexValueOrNull(row?.first_sync_incomplete),
+    lastCleanupAt: indexValueOrNull(row?.last_cleanup_at),
     settings: parsePruneSettingsRows(input.settingsRows),
     sizeBytes: decodeSize(input.sizeAfter)
   };
@@ -89,7 +95,9 @@ export async function readMergedPreflight(env: Env): Promise<CronPreflight> {
         (SELECT value      FROM sync_state WHERE key = ?) AS blocked_value,
         (SELECT value      FROM sync_state WHERE key = ?) AS orphans_value,
         (SELECT complete   FROM search_index_state WHERE id = 1) AS search_complete,
-        (SELECT value      FROM sync_state WHERE key = 'first_sync_done') AS first_sync_done`)
+        (SELECT value      FROM sync_state WHERE key = 'first_sync_done') AS first_sync_done,
+        (SELECT value      FROM sync_state WHERE key = 'first_sync_incomplete') AS first_sync_incomplete,
+        (SELECT value      FROM sync_state WHERE key = 'last_cleanup_at') AS last_cleanup_at`)
       .bind(
         DB_PRUNE_INDEX_STATE_KEY,
         DB_PRUNE_INDEX_STATE_KEY,
