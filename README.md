@@ -1,63 +1,60 @@
 # NodeSeek RSS Reader
 
-运行在 Cloudflare Workers 上的 NodeSeek RSS 阅读与订阅网站，只适配 `https://rss.nodeseek.com/`。
+运行在 Cloudflare Workers 上的 NodeSeek RSS 纯阅读器，只适配 `https://rss.nodeseek.com/`。
 
 [![Powered by Cloudflare](https://img.shields.io/badge/Powered%20by-Cloudflare-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 
+## 当前阶段 / 后续阶段（纯阅读器改造）
+
+当前已在本地实现 **Phase A（运行时收敛）**，尚未实施 Phase B/C/D。Phase A 保留 RSS 抓取、帖子列表、板块筛选、分页、注册登录、已读状态、高亮/屏蔽规则与导入导出、管理员页面、基础清理和诊断；移除搜索、订阅规则、邮件/Telegram 通知、推送日志、通知调度状态、FTS5 搜索索引与 ABCD 实验。页面无搜索框；订阅、通知设置、账号邮箱/Telegram 绑定、订阅导入导出等接口返回 404，`/telegram/webhook` 返回 404；`q` 参数被忽略，按普通列表处理。
+
+Phase A 不新增迁移、不执行破坏性数据删除：旧订阅、推送日志、FTS 搜索表、搜索/通知配置、废弃 `sync_state` 键以及用户邮箱/Telegram 列仍原样保留在 D1 中，但运行时不再读写；容量删除、容量相关的 `read_states` 删除、FTS 孤儿清理与裁剪租约全部关闭，历史帖子一条不删，仅保留容量探针与 `read_states(post_id)` 索引验证/恢复状态机。管理员删除用户暂时返回 HTTP 503 维护响应（`ADMIN_USER_DELETE_DISABLED`），待 Phase C 恢复。
+
+后续阶段当前未实施：
+
+- **Phase B**：Phase A 部署并观察至少 72 小时通过后，移除 Queue producer/consumer/DLQ、相关模块与旧 cron 路由，仅保留单 sync cron。
+- **Phase C**：通过新的顺序编号迁移清理旧表、旧设置与废弃 `sync_state` 键，清空用户邮箱/Telegram 列，并恢复管理员删除用户。
+- **Phase D**：基于真实数据测量后实现固定容量裁剪：100MB 触发、90MB 停止；UTC 23:30-00:00（北京时间 07:30-08:00）窗口；约 100 帖/批，保留 24 小时双护栏、最旧优先、先删 `read_states` 再删 `posts` 等保护。
+
+完整阶段边界、迁移与验收条件见 [docs/2026-12-23-pure-reader.md](docs/2026-12-23-pure-reader.md)。
+
 ## 功能
 
-- 每分钟抓取一次 NodeSeek RSS。
-- 首次运行导入当前 RSS 全部帖子，不推送历史通知。
-- 浏览器刷新当前页面即可看到最新帖子。
-- D1 数据库存储帖子、用户、阅读进度、规则和推送日志。
-- 数据库达到容量阈值时自动清理最旧帖子：索引在首个 UTC 23:30–00:00 窗口按 0→1→2 状态机建立并验证（与当前库大小无关），验证通过后，cron 在 UTC 23:30–00:00 先完成 RSS 同步再裁剪；免费默认 480MB 触发、目标为触发阈值减 30 MB（默认 450 MB）；付费默认 9850MB → 9000MB（触发阈值≤9000MB 时按阈值-30MB）；每个 UTC 日最多 10,000 条；超过套餐最大容量减 2MB 时新帖每轮最多写入 5 条。
-- 开放注册，用户名密码登录。
-- 每用户独立的高亮、屏蔽、订阅正则，支持 `####` 链式多段匹配。
-- 搜索由 Worker 端 FTS5 索引按字面关键词匹配标题和正文，结果页在浏览器本地翻页；搜索结果不应用屏蔽规则，高亮规则仍然生效。
-- 普通列表在浏览器端应用同步的屏蔽规则；搜索结果不应用屏蔽规则。
-- 订阅通过 Brevo 邮件和 Telegram Bot 推送。
-- OLED 纯黑暗色模式，适配手机、平板、PC、Mac。
-- 每页默认 80 贴（管理员可配置 10-500），支持板块筛选、字面关键词搜索、URL 页码、快速跳页；搜索结果上限管理员可配置 50-500（默认 200）。
-- 首页显示部署构建对应的 Git 短 commit 版本号；`npm run deploy` 构建时自动注入，不是 package 版本号。
+- 每分钟抓取一次 NodeSeek RSS（单 sync cron `*/1 * * * *`），通过 GUID 去重与 `INSERT OR IGNORE` 入库，并做 HTML 清洗。
+- 首次运行导入当前 RSS 全部帖子。
+- 浏览器刷新当前页面即可看到最新帖子；支持板块筛选、`?page=N` 分页（兼容 `/page/:page`）、上一页/下一页、页码窗口和快速跳页。
+- D1 活跃数据用于帖子、用户、会话、已读状态、高亮/屏蔽规则、同步状态与设置/诊断；旧表在 Phase A 保留但不访问。
+- 开放注册，用户名密码登录与退出；会话 Cookie 保留 30 天。`/api/me` 仅返回基本用户信息（`id`、`username`）。
+- 登录用户的已读状态存 D1，匿名用户的已读状态存浏览器 localStorage；保留 `POST /api/read-state` 协议。点击卡片经根相对 `/go?v=2#p=<post id>&u=<编码链接>` 中转外壳打开原帖，在已验证 `nodeseek.com` 域名后广播已读、发送回执并跳转。
+- 每用户独立的高亮、屏蔽正则，支持 `####` 链式多段匹配；规则仅在浏览器端执行。高亮分组与屏蔽规则支持 JSON 导出/导入，导入先整体校验，再原子覆盖；普通列表先应用屏蔽规则，再应用高亮规则。
+- 独立管理员页面 `/admin?token=ADMIN_SECRET`：配置已读保留天数、每页数量、付费版 D1 开关与容量探针阈值（仅探针/诊断，不触发删帖）；查看用户列表；删除用户暂时维护中。
+- OLED 纯黑暗色模式，响应式适配手机、平板、PC、Mac；每页默认 80 条（管理员可配置 10-500），不显示精确总页数。
+- 首页显示部署构建对应的 Git 短 commit 版本号；`npm run deploy` 构建时注入 `COMMIT_VERSION`，不是 package 版本号。
+- 诊断：`GET /health`、`GET /api/rss-test`（需登录）、`GET /api/debug/status?token=ADMIN_SECRET`。`/api/debug/status` 顶层保留 `worker`、`database`、`sync`、`home`、`cronTiming`、`storage`、`rss`（及基础 `ok`、`timestamp`、`timings`）；`storage.deletionEnabled` 固定为 `false`，不含通知、订阅或搜索诊断字段。
 
 ## 规则书写：`####` 链式正则
 
-高亮、屏蔽、订阅规则统一支持用字面 `####`（四个井号）把一条规则分隔为最多 4 段正则：各段在同一段文本里全部命中时规则才生效；高亮规则会把每个命中的分段都标记出来。
+高亮、屏蔽规则统一支持用字面 `####`（四个井号）把一条规则分隔为最多 4 段正则；各段在同一段文本里全部命中时规则才生效；高亮规则会把每个命中的分段都标记出来。
 
 - 分隔符按字面识别，额外井号并入相邻段：`a#####b` 解析为段 `a` 和 `#b`，`a######b` 解析为段 `a` 和 `##b`。
-- 最多 4 段；不含 `####` 的规则按单段正则处理，与原有行为完全一致。
+- 最多 4 段；不含 `####` 的规则按单段正则处理。
 - 整条规则先去掉首尾空白，再按完整长度（含分隔符与段内空格）限制在 200 字符以内。
 - 分隔符两侧的空格保留在相邻段内部并参与匹配：`Alpha #### Beta` 的两段是 `Alpha ` 和 ` Beta`，而 `Alpha####Beta` 的两段是 `Alpha` 和 `Beta`。
 - 完全空白（去掉空格后为空）的段会被拒绝，整条规则不会保存。
 - 想匹配连续井号本身时，用量词写法 `#{4}` 表示四个井号字符，避免被当作链式分隔符。
-- 搜索关键字（`?q=`）是字面关键词，不是正则；`####` 在搜索里只是普通文本。链式正则语义只适用于高亮、屏蔽、订阅规则。
-
-## 搜索
-
-搜索是字面关键词匹配，不是正则：`.*`、`(`、`[` 等正则符号一律按普通文本处理。
-
-- 输入先去掉首尾空白，再按空格拆分成多个关键词；英文字母 A-Z 不区分大小写（仅限 ASCII，其余字符按原样精确匹配）。
-- 整条搜索词最多 200 字符，超长提示「搜索关键词过长（最多 200 字符）」。
-- 最多 10 个关键词（去重后），超出提示「搜索关键词过多（最多 10 个）」。
-- 至少要有一个不少于 2 个字符的关键词，否则提示「请至少输入一个两字及以上的关键词」；单字关键词不能锚定，只参与命中计数。
-- 锚定词优先取最长的不小于 3 字符关键词（同长取输入靠前的），没有则取第一个两字关键词；每条结果都必须包含锚定词。
-- 排序：命中关键词个数多的在前，个数相同按发布时间新到旧，再按 id 新到旧。
-- 命中结果最多返回「搜索结果上限」条（管理员可配置 50-500，默认 200）；结果页在浏览器本地按「每页数量」翻页，翻页不发新的网络请求。
-- 高亮、屏蔽、订阅规则仍按 `####` 链式正则匹配，语义不变；搜索结果不应用屏蔽规则，高亮规则仍然生效。
-- 搜索基于 D1 FTS5 索引（标题 + 正文）。新帖同步入库时即时建索引；内联索引在每次同步的首个失败后停止尝试，帖子仍全部入库，循环结束后只记录一对索引错误与重试标记（固定 2 条诊断查询），由 `complete=0` 让 cron 回填修复所有未索引帖子。历史帖子由 cron 每分钟最多回填 20 条，可断点续跑，不做一次性全量回填，无需手动执行任何批量 SQL。回填保留为首次构建与写入失败后的修复路径，历史索引构建完成后不再单独执行。
-- 历史索引构建完成前，搜索只覆盖已建立索引的帖子，页面会显示「历史搜索索引仍在构建中」提示；构建状态与最近错误可通过 `/api/debug/status`（管理员 token）的 `searchIndex` 字段查看。
+- 链式正则语义只适用于高亮与屏蔽规则；保存、导入与匹配共用同一套校验规则。
 
 ## Cloudflare 免费资源
 
 本项目使用：
 
-- Cloudflare Workers 免费额度。
-- Cloudflare D1 免费额度（单库上限 500MB；数据库接近上限时由自动清理删除最旧帖子腾出空间）。
-- Cloudflare Queues 免费额度（每天 10,000 次操作，消息最长保留 24 小时）。
-- Cloudflare Cron Triggers。
+- Cloudflare Workers 免费额度（每次 HTTP 请求与 Cron Trigger 10ms CPU、每次调用 50 次 D1 查询等平台限制仍然适用）。
+- Cloudflare D1 免费额度（单库上限 500MB；当前 Phase A 不执行容量删帖，仅保留容量探针与近满库写入保护）。
+- Cloudflare Queues 免费额度（每天 10,000 次操作，消息最长保留 24 小时；Phase A 保留 Queue/DLQ 绑定与兼容路径，默认 `INGEST_MODE=inline` 不依赖 Queue，Phase B 计划移除）。
+- Cloudflare Cron Triggers（仅配置一个 sync cron `*/1 * * * *`）。
 - GitHub 免费仓库。
 
-邮件使用 Brevo HTTPS API，需自行确认 Brevo 免费额度和发信域名配置。
+当前阶段不需要额外邮件或聊天机器人服务。
 
 ## 网页部署
 
@@ -67,10 +64,9 @@
 4. 选择你刚刚 Fork 的仓库。
 5. 构建命令填写 `npm run deploy`。
 6. 其余配置保持默认并开始部署。
-7. 构建脚本会自动创建或复用 D1 数据库 `nodeseek-rss-reader`，自动创建或复用 Queue `nodeseek-rss-reader-ingest` 与死信队列 `nodeseek-rss-reader-ingest-dlq`，生成 D1/Queue 绑定配置，并自动执行数据库迁移。
-8. 部署后在 Workers Logs 观察 `cron_route` 日志：`INGEST_MODE=inline` 已保证每个 UTC 分钟最多执行一次 sync；先确认 sync / notify / maintenance 三个 role 分别触发，再考虑后续 Queue 阶段。
-9. 部署完成后打开 Workers 域名，注册第一个用户。
-10. 如需邮件或 Telegram 推送，在 Cloudflare 项目设置中添加对应 Secrets 和变量，然后重新部署。
+7. 构建脚本会自动创建或复用 D1 数据库 `nodeseek-rss-reader`，创建或复用 Queue `nodeseek-rss-reader-ingest` 与死信队列 `nodeseek-rss-reader-ingest-dlq`，生成绑定配置并应用数据库迁移。
+8. 部署完成后打开 Workers 域名注册第一个用户。
+9. 如需管理员页面，在 Cloudflare Worker 的 Secrets 中添加 `ADMIN_SECRET`，然后访问 `/admin?token=你的ADMIN_SECRET`；管理员配置详见下文。
 
 ## 自动构建命令
 
@@ -82,72 +78,61 @@ npm run deploy
 
 这个命令会执行：
 
-- 查询当前 Cloudflare 账号下是否已有 `nodeseek-rss-reader` D1 数据库。
-- 不存在时自动创建该 D1 数据库。
-- 查询并幂等创建 Queue `nodeseek-rss-reader-ingest` 及其死信队列 `nodeseek-rss-reader-ingest-dlq`（已存在时复用）。
-- 生成 `wrangler.generated.jsonc`，包含三个 Cron Triggers、Queue producer/consumer/DLQ、D1 绑定和运行时变量。
-- 同步更新根目录 `wrangler.jsonc`，确保 Cloudflare 最终部署阶段也带有 `DB` 与 `INGEST_QUEUE` 绑定。
+- 查询当前 Cloudflare 账号下是否已有 `nodeseek-rss-reader` D1 数据库；不存在时创建。
+- 查询并幂等创建 Queue `nodeseek-rss-reader-ingest-dlq` 与 `nodeseek-rss-reader-ingest`（存在时复用）；创建后轮询 `queues info` 最多 10 次、每次间隔 5 秒，等待 Queue 对部署校验可见。
+- 生成 `wrangler.generated.jsonc`：包含单个 Cron `*/1 * * * *`、Queue producer/consumer/DLQ、D1 绑定 `DB` 与运行时变量 `RSS_URL`、`COMMIT_VERSION`、`INGEST_MODE`、`INGEST_ITEMS_PER_MESSAGE`、`HTML_MODE`。
+- 同步更新根目录 `wrangler.jsonc`，使 Cloudflare 部署时带有 `DB` 与 `INGEST_QUEUE` 绑定；仓库中提交的根配置保留单 cron 与 Queue 配置，不含手动 `database_id` 绑定。
 - 自动执行全部待应用的数据库迁移（`migrations/` 目录）。
-- 验证 `posts`、`users`、`sync_state` 表已经存在。
+- 验证 `posts`、`users`、`sync_state`、`app_settings`、`admin_sessions` 表已存在。
 - 执行 Worker 打包 dry-run 校验。
 - 使用自动生成的配置部署 Worker。
 
-迁移链为 `0001..0012` 与 `0014`（中间编号有意空缺）。搜索索引迁移（`migrations/0012_search_indexes.sql`）会随上述迁移步骤自动应用；`migrations/0014_read_states_post_id_index.sql` 是 ledger-only/no-op 迁移，不会在部署时预建 `read_states(post_id)` 索引。cron 在首个 UTC 23:30–00:00 窗口按 0→1→2 状态机建立该索引，并用 `sqlite_schema` + `PRAGMA index_info` 独立验证，验证通过后才启用容量裁剪。旧版显式 `"450"` 在运行时按 480 生效，无需迁移；管理员重新保存 450 仍按 450 生效。部署完成后由 cron 每分钟最多回填 20 条历史帖子，逐步补齐搜索索引，可断点续跑；回填保留为首次构建与写入失败后的修复路径，完成历史索引后不再单独执行；无需手动执行任何批量 SQL。
+迁移链为 `0001..0012` 与 `0014`（中间编号有意空缺）；Phase A 不新增迁移、不改写已部署迁移。`migrations/0012_search_indexes.sql` 创建的历史搜索索引表仍保留在 D1 中，但 Phase A 运行时不读取、不写入、不删除，待 Phase C 清理；`migrations/0014_read_states_post_id_index.sql` 是 ledger-only/no-op 迁移，不会在部署时预建 `read_states(post_id)` 索引，运行时由 `sync_state.db_prune_index_state` 的 `"0"`/`"1"`/`"2"` 状态机按需建立、独立验证与恢复（只做索引验证/恢复，不进入容量删除分支）。无需手动执行任何 SQL。
 
-## Queue 摄取与分阶段启用
+## Queue 摄取与阶段说明
 
-**当前版本请保持 `INGEST_MODE=inline`。** Queue 模式已实现，原 6 个阻塞项（首同步时序、快照范围与 retry cap、`sendBatch` 分批、FTS 崩溃恢复、通知 lease、canary 5 帖/消息）已在本地修复并通过复审；启用前仍需用部署日志确认三 cron 是否合并、免费套餐 CPU 与 Queue ops，并由 owner 放行。详见 `AGENTS.md`「Queue 阻塞项修复状态」。
+Phase A 默认 `INGEST_MODE=inline`，部署配置仅有一个 sync cron `*/1 * * * *`。Queue 兼容在 Phase A 保留：producer、consumer、DLQ 绑定与 `INGEST_MODE=inline|queue` 仍存在，消费端只负责完整解析、HTML 清洗与 `INSERT OR IGNORE` 入库，不再写 FTS、不触发通知。旧消息即使带有旧字段，只要符合 `IngestMessageV1` 仍可正常消费入库。
 
-以下描述目标架构，部署后按阶段启用；各阶段以本节末尾的说明为准。
-
-新架构把 RSS 完整解析、清洗、入库与搜索索引从每分钟同步 cron 移到 Cloudflare Queue 消费者：同步 cron 只做轻量 GUID 预筛与入队，通知和搜索回填各自独立 cron。免费套餐 Queues 配额为每天 10,000 次操作（每条消息约 3 次操作，消息最长保留 24 小时），本项目的业务目标是每天不超过 6,000 次操作。
-
-首同步使用 10 分钟有界重试窗口；窗口到期会原子推进通知游标并保留缺失 GUID 审计，之后普通新帖正常入队。被放行的历史 GUID 即使晚到入库也不会触发通知；非法或缺失的首同步起点会修复为新的 10 分钟窗口，不会立即放行。
-
-三个 Cron Triggers（部署配置顺序固定）：
-
-| 表达式 | 角色 |
-| --- | --- |
-| `*/1 * * * *` | sync：抓取 RSS 并投递摄取消息 |
-| `* * * * *` | notify：按游标分批发送订阅通知 |
-| `0-59 * * * *` | maintenance：搜索索引回填 |
-
-sync 与 notify 的表达式文本不同，但语义都是每分钟；Cloudflare 是否把它们合并成一次触发需要部署后验证。首次上线先保持 `INGEST_MODE=inline`，在 Workers Logs 里查看 `cron_route` 日志：能分别看到 sync / notify / maintenance 路由后，再按阶段推进。Queue 模式本身的原 6 个代码阻塞项已修复，但仍需先用 inline 部署验证平台行为；在 owner 放行前不要切换。如果平台把三个 cron 合并成一次触发，回退到独立 Worker，或把通知 cron 调整为 `*/2 * * * *`（需 owner 批准）。
-
-### 切换与回滚
-
-构建脚本读取环境变量决定部署后的运行模式：
-
-- `INGEST_MODE=inline`（默认）：同步 cron 内联解析、入库与建索引，不依赖 Queue 消费者。
-- `INGEST_MODE=queue`：同步 cron 只入队，由 `nodeseek-rss-reader-ingest` 消费者完成解析入库。
-- `HTML_MODE=regex`（默认）/ `HTML_MODE=rewriter`：正文清洗路径，按阶段启用。
-- `INGEST_ITEMS_PER_MESSAGE=5|3|1`：queue 模式下每条摄取消息携带的帖子数（默认 5）；canary 可降档后重新部署，已入队的 5 帖消息不受影响。
-
-切换方式：在 Cloudflare Workers 构建项目设置里添加同名环境变量，或在本地执行 `INGEST_MODE=queue npm run deploy`。回滚把变量改回 `inline`（或删除变量）后重新部署；从 `queue` 回滚到 `inline` 时，先保持 consumer 部署到队列积压排空（消息最长保留 24 小时）再移除 consumer，避免已入队消息丢失。
-
-本仓库的 Queue 代码路径已实现；部署模板与构建脚本能创建 Queue/DLQ 并写入三个 cron。原 6 个阻塞项已修复并通过本地验证；在完成部署日志验证并由 owner 放行前，请保持 `INGEST_MODE=inline`。
+- `INGEST_MODE=inline`（默认）：sync cron 在同一次调用内完成 RSS 抓取、GUID 去重、解析、清洗与入库，不依赖 Queue 消费者。
+- `INGEST_MODE=queue`：sync cron 仅做轻量 GUID 预筛、feed 内去重与入队；由 `nodeseek-rss-reader-ingest` 消费者完成入库。Phase A 观察期内保持 inline，Phase B 计划移除 Queue 及该模式。
+- `INGEST_ITEMS_PER_MESSAGE=5|3|1`：Queue 模式下每条摄取消息携带的帖子数（默认 5）；消息遵循 `IngestMessageV1` 的条数与大小上限（最多 10 个 item，目标 64KB、硬上限 120KB），单个超限 item 不截断，记录到 `sync_state.last_ingest_error` 后跳过。
+- `HTML_MODE=regex`（默认）/ `HTML_MODE=rewriter`：正文清洗路径；`rewriter` 仍为实验路径。
+- Queue 模式保留首同步 GUID 快照、10 分钟有界重试窗口、超时释放、`first_sync_incomplete` 审计与释放 GUID 过滤；完成或释放时不再写任何通知状态。
+- 旧 cron 表达式 `* * * * *`、`0-59 * * * *` 以及未知表达式如果仍被平台触发，只写 `cron_route` 路由/跳过日志后直接返回，不访问 D1、不执行同步、不入队、不清理、不裁剪。
+- inline 模式保留每个 UTC 分钟最多一次同步的门禁（D1 异常时 fail-open）与合并预检（merged preflight）。
+- `wrangler.local-qa.jsonc` 使用占位本地 D1 与 Queue 绑定，不含 Cron Triggers 与 observability，`COMMIT_VERSION` 固定为 `local`。
 
 ## 环境变量
 
-`wrangler.jsonc` 已内置：
+仓库提交的 `wrangler.jsonc` 内置变量：
 
 ```json
 {
   "RSS_URL": "https://rss.nodeseek.com/",
   "INGEST_MODE": "inline",
+  "INGEST_ITEMS_PER_MESSAGE": "5",
   "HTML_MODE": "regex"
 }
 ```
 
-`COMMIT_VERSION` 由构建脚本按当前 Git commit 注入，不要手动填写。`INGEST_MODE` 与 `HTML_MODE` 可在构建环境变量中覆盖（见上文「Queue 摄取与分阶段启用」）。
+- `COMMIT_VERSION`：由 `npm run deploy` 构建脚本按当前 Git commit 短 SHA（7 位）注入，不要手动填写。
+- `INGEST_MODE`：`inline`（默认）或 `queue`；Phase A 观察期保持 `inline`。
+- `INGEST_ITEMS_PER_MESSAGE`：`1`、`3` 或 `5`（默认 `5`），仅影响 Queue 模式的消息打包。
+- `HTML_MODE`：`regex`（默认）或 `rewriter`，正文清洗路径。
+- `READ_STATE_RETENTION_DAYS`：可选环境变量回退，用于已读状态保留天数；优先使用管理员设置（默认 7 天）。
+- `WORKER_NAME`、`D1_DATABASE_NAME`：可选构建变量，分别覆盖默认的 Worker 名称与 D1 数据库名称；Queue 名称固定为 `nodeseek-rss-reader-ingest` 与 `nodeseek-rss-reader-ingest-dlq`。
 
-通知功能可以在网页管理员后台配置。若要启用管理员后台，请在部署后添加一个 Secret：
+## 管理员页面与 Secret
+
+管理员页面不需要管理员账号，使用单个 Secret 认证。部署后添加 Secret：
 
 ```bash
 npx wrangler secret put ADMIN_SECRET
 ```
 
-`ADMIN_SECRET` 建议使用 32-64 位小写字母和数字。URL 的域名不区分大小写，但 `token` 参数值区分大小写；为了减少复制和输入错误，推荐只用小写字母和数字。可以包含特殊字符，但不推荐；如果使用特殊字符，放进 `/admin?token=...` 时必须 URL 编码。避免使用空格和这些容易影响 URL/Shell 的字符：`?`、`#`、`&`、`%`、`=`、`+`、`/`、`\`、引号、反引号、`<`、`>`。
+也可以在 Cloudflare 控制台的 Worker「设置 / Settings」→「变量和机密 / Variables and Secrets」中添加 Secret 类型变量 `ADMIN_SECRET`。
+
+`ADMIN_SECRET` 建议使用 32-64 位小写字母和数字。URL 的域名不区分大小写，但 `token` 参数值区分大小写；为减少复制输入错误，推荐只用小写字母和数字。可以包含特殊字符，但不推荐；如使用特殊字符，放进 `/admin?token=...` 时必须 URL 编码。避免使用空格和容易影响 URL/Shell 的字符：`?`、`#`、`&`、`%`、`=`、`+`、`/`、`\`、引号、反引号、`<`、`>`。
 
 推荐示例：
 
@@ -155,99 +140,33 @@ npx wrangler secret put ADMIN_SECRET
 r7m4qp9vz2kx8nw6ta3yh5bc1ls0defg
 ```
 
-Cloudflare 保存 Secret 后不会再显示明文，保存前请复制到密码管理器或安全位置。添加后点击输入框下方空白处，让「保存 / Save」按钮变亮；点击「保存 / Save」后如弹出部署选择，点击「不部署 / Do not deploy」即可生效。然后访问：
+Cloudflare 保存 Secret 后不会再显示明文，保存前请复制到密码管理器或安全位置。添加后访问并保存完整管理链接为书签（链接包含 Secret，不要分享）：
 
 ```text
 https://你的域名/admin?token=你的ADMIN_SECRET
 ```
 
-请保存这个管理入口为书签。管理链接包含 Secret，不要分享给其他人。
-
-也可以继续用 Cloudflare 变量作为 fallback：`BREVO_API_KEY`、`TELEGRAM_BOT_TOKEN`、`MAIL_FROM`、`MAIL_FROM_NAME`。
-
-## Brevo 邮件
-
-1. 打开 [Brevo 官网](https://www.brevo.com/) 并注册或登录账号。
-2. 进入 Brevo 控制台，打开右上角账号菜单。
-3. 进入「SMTP & API」。
-4. 切换到「API Keys」，也可以尝试直接打开 [Brevo API Keys 页面](https://app.brevo.com/settings/keys/api)。
-5. 点击「Generate a new API key」，名称可填写 `NodeSeek RSS Reader`。
-6. 复制生成的 API Key。
-7. 访问 `/admin?token=你的ADMIN_SECRET` 进入独立管理员页面。
-8. 填写 Brevo API Key、发件邮箱和发件人名称。
-9. 用户在网页设置里绑定自己的收件邮箱。
-
-注意：发件邮箱必须是 Brevo 允许发送的邮箱或已验证域名下的邮箱；如果邮件发不出去，请先在 Brevo 检查 Sender / Domain 是否已验证。API Key 保存后不会在管理员页明文显示，留空保存不会覆盖旧 Key。
-
-## Telegram Bot
-
-1. 在 Telegram 找到 `@BotFather`。
-2. 创建 Bot 并复制 Token。
-3. 访问 `/admin?token=你的ADMIN_SECRET` 进入独立管理员页面。
-4. 填写 Telegram Bot Token。
-5. 部署完成后，在网页设置里查看自己的绑定码。
-6. 用户向 Bot 发送 `/start 绑定码`。
-7. 也可以直接在网页设置里填写自己的 Chat ID。
-8. 如需 Webhook，设置为 `https://你的域名/telegram/webhook`。
+管理员页面与 `/api/admin/*` 都在服务端做常量时间 token 比较；管理 API 也支持 `x-admin-token` 请求头传递 token。缺少 `ADMIN_SECRET` 时管理页返回配置提示，错误 token 返回 403/401。更换 `ADMIN_SECRET` 后旧管理链接失效，请使用新 token 访问。
 
 ## 管理员后台
 
-管理员后台不需要管理员账号，使用单个 Secret 认证：
+管理员页面可配置（设置接口只更新请求中提交的字段，省略字段保持原值）：
 
-```text
-ADMIN_SECRET
-```
+- 已读保留天数：默认 7 天，范围 1-3650；过期 `read_states` 由每日基础清理删除，未配置时可用 `READ_STATE_RETENTION_DAYS` 环境变量回退。
+- 每页数量：默认 80，范围 10-500；缺失或非整数输入回退 80，越界整数钳制到 10 或 500。
+- 付费版 D1 开关：默认关闭（免费最大容量 500MB，付费最大容量 10GB）。
+- 数据库容量探针阈值（MB）：范围 100-9850；免费默认 480、付费默认 9850。当前阶段仅用于容量探针与诊断展示；付费版开关还参与最大容量与近满库写入保护计算（超过套餐最大容量减 2MB 时每轮最多写入 5 条新帖），不执行容量删帖或清理。页面提示「当前阶段仅保留容量探针与索引诊断，不执行容量删帖或清理」。索引状态 `sync_state.db_prune_index_state` 取值 `0`（未验证）、`1`（建索引/恢复）、`2`（已验证），仅用于索引验证/恢复与诊断。
+- 用户列表：显示用户名、高亮分组数、屏蔽规则数与已读数。管理员页不提供删除操作并提示「删除用户功能暂时维护中」；`DELETE /api/admin/users/:id` 在管理员 token 认证通过后、任何 D1 访问前固定返回 HTTP 503 JSON 维护响应（`code: "ADMIN_USER_DELETE_DISABLED"`），Phase C 恢复。
 
-访问：
+管理员页面不再包含邮件、聊天机器人、通知、搜索或推送日志保留期设置。
 
-```text
-/admin?token=你的ADMIN_SECRET
-```
+## 阅读与已读状态
 
-访问 URL 中的 `token` 正确时会直接打开独立管理员页面。请保存完整管理入口为书签；管理链接包含 Secret，不要分享给其他人。
-
-管理员后台可配置：
-
-- Brevo API Key
-- 发件邮箱
-- 发件人名称
-- Telegram Bot Token
-- 已读状态保留天数，默认 7 天
-- 数据库自动清理触发阈值（MB），免费默认 480、付费默认 9850，范围 100-9850；清理目标免费 450MB、付费 9000MB（触发阈值≤9000MB 时按阈值-30MB）；正常删除窗口 UTC 23:30–00:00；索引未验证不删帖，每个 UTC 日最多 10,000 条。
-- 付费版 D1 开关（默认关闭；免费最大容量 500MB，付费 10GB）
-- 推送日志保留天数，默认 30 天
-
-敏感配置会使用 `ADMIN_SECRET` 加密后存入 D1。如果更换 `ADMIN_SECRET`，需要重新填写 Brevo API Key 和 Telegram Bot Token。
-
-Webhook 设置示例：
-
-```bash
-curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://your-worker.workers.dev/telegram/webhook"}'
-```
-
-## 数据库自动清理
-
-Cloudflare 免费版 D1 每个数据库上限 500MB；管理员可在后台打开「付费版 D1」，最大容量变为 10GB。索引在首个 UTC 23:30–00:00 窗口按 0→1→2 状态机建立并验证，与当前库大小无关。数据库达到「数据库自动清理触发阈值」（免费默认 480MB，付费默认 9850MB，可在 100-9850MB 之间调整）后，cron 会在 UTC 23:30–00:00 先完成 RSS 同步，再按最旧优先删除帖子，免费版清理到 450MB、付费版清理到 9GB 停止。
-
-- 触发与目标：免费默认 480MB 触发，目标为触发阈值减 30 MB（默认 450 MB）；付费默认 9850MB → 9000MB（触发阈值≤9000MB 时按阈值-30MB）；免费保留 30MB 滞回；正常删除窗口 UTC 23:30–00:00。索引在首个 UTC 23:30–00:00 窗口建立并验证，与当前库大小无关。
-- 索引状态机：`sync_state.db_prune_index_state` 为 `"0"`（未验证：正常 RSS、零裁剪）、`"1"`（建索引/恢复：只做状态读写、0014、独立验证和错误日志，暂停 RSS/订阅/保留清理/FTS 孤儿/搜索回填/裁剪，HTTP 不关闭）、`"2"`（已验证终态，不再执行 0014）。状态 0 在窗口内且本轮同步/订阅完成后按观测到的 `updated_at` 原子领取 `"1"`（过期读者不能覆盖更新的失败标记）并执行幂等 `CREATE INDEX IF NOT EXISTS idx_read_states_post_id ON read_states(post_id)`；DDL 后用 `sqlite_schema` 与 `PRAGMA index_info` 独立验证，通过才写 `"2"`；失败/超时/验证失败写回 `"0"` 并在本窗口不再重试。崩溃在 `"1"` 时下一轮先验证，不重跑 DDL；索引在 `"2"` 下丢失时只记录异常并停止裁剪，不自动重建。
-- 5 帖限流：当 `size > 套餐最大容量 - 2MB`（免费 498MB，付费 9998MB）时，每次同步最多写入 5 条新帖；正常低于该阈值时按 RSS feed 窗口写入。任何情况下都不设 0。
-- 每日上限：每个 UTC 日最多删除 10,000 条（含建索引当日）；每批删除前先做原子配额预留，跨 UTC 日自动重置。
-- D1 日写配额耗尽时：没有应用级总写入上限，只记录 Workers Logs、结束本轮，不循环/重试/休眠；等待 00:00 UTC 重置后，仍需等到下一个 UTC 23:30–00:00 窗口才继续裁剪。日写配额错误不会进入满库降级路径。
-- 设置读取：缺 `d1_paid_enabled` / `db_prune_limit_mb` 行时按当前套餐默认；D1 读取错误不是默认值：本轮 cron 继续 RSS 同步与订阅，但跳过容量裁剪与 FTS 孤儿清理，且只记录 Workers Logs，不写状态或错误键。
-- 双重时间护栏：只删除 `published_at` 和 `fetched_at` 都早于 24 小时前的帖子，避免误删刚导入的旧帖。
-- 正常删除顺序：按 `published_at ASC, id ASC` 取最旧帖子，依次删除 `read_states`、两个搜索索引表和 `posts`，四条语句在同一个 D1 batch 内执行。
-- 满库自愈：如果四条语句的 batch 因容量上限失败，改为单语句先删 `read_states`、再删 `posts` 释放正文空间；对应 FTS 行暂时留作孤儿，并在确认已删除帖子后立即把 `sync_state.db_prune_fts_orphans_pending` 置为 `"1"`（早于任何退款或本轮提前返回，正常四语句路径绝不设置）。标记为 `"1"` 时，等空间恢复后由独立游标每轮每表最多清理 25 行，两个游标都完成后清回 `"0"`，部分失败保留标记与游标；标记非 `"1"` 时完全跳过扫描。不 DROP 索引表，也不建 JSON 队列。
-- 满库保护与计数：`read_states` 删除失败不会阻止 `posts` 删除（日写配额错误除外）；`blocked_full=1` 不再暂停容量裁剪，库仍达到触发阈值时窗口内下一分钟继续重试初始化、候选查询与删除（保留上次错误作为基础诊断），该标记只作为诊断与 FTS 孤儿清理的闸门，降到阈值以下才清除；只有当 100 行单语句 `posts` 删除因 `Exceeded maximum DB size` 失败时才进入 1 行降级；非容量错误视为未知并保留配额预留、结束本轮（不降级）。降级时同一轮对同批前 10 个 ID 逐条重试（每个 ID 最多删 `read_states` 与 `posts` 两条语句），确认删除计入计数、确认未删及未尝试退款、缺失或非数字 `changes` 视为未确认并保留预留，随后立即结束本轮并设置 `blocked_full=1`；数字 `changes` 缺失或非容量异常视为未知，保留配额预留并结束本轮；状态键初始化失败时本轮零删除。
-- 计数：只按实际删除的 `posts` 行数结算；`"1100.0"` 会规范为 `"1100"` 并视为当天已用，不按帖子总数差值退款。
-- 单次 cron：状态 `"2"` 先完成 RSS 同步、订阅和保留清理，再按窗口、索引、容量、日额度裁剪；正常循环最多 5 批、500 条帖子；状态键初始化失败时本轮零删除。失败只记录到 `sync_state.db_prune_last_error`，不会阻断同步；00:00Z 后不再启动新批次。
-- 租约：只有状态 `"2"` 在 UTC 23:30–00:00 窗口内真正裁剪时才获取清理租约；窗口外同步、通知和搜索回填都不会获取或刷新该租约；接近容量上限时的 5 帖限流仍每轮单独探测一次库大小。
-- 帖子删除只由容量裁剪执行；不设年龄清理。
-- 搜索回填：`SEARCH_BACKFILL_BATCH=20`，只回填历史索引，不限制新帖；每分钟最多 20 条。`search_index_state.complete=1` 后不再单独执行，回填只作为首次构建与写入失败后的修复路径。
-- 诊断：`/api/debug/status`（管理员 token）的 `storage` 字段包含 `indexState`、`indexStateRaw`、`indexStateInvalid`、`indexDay`、`dailyCap`、`sizeBytes`、`limitBytes`、`targetBytes`、`active`、`deletedToday`、`lastPruneAt`、`lastPruneError`、`paidPlan`、`maxCapacityBytes`、`fivePostThresholdBytes`、`blockedFull`，并在 `timings` 中记录 `storageMs`。
-- 配置：`db_prune_limit_mb`（免费 480 / 付费 9850，clamp 100..9850）、`d1_paid_enabled`（默认 false）；目标免费 450MB / 付费 9000MB（触发阈值≤9000MB 时按阈值-30MB）；正常删除窗口 UTC 23:30–00:00；旧版显式 `"450"` 在运行时按 480 生效，无需迁移；管理员重新保存 450 仍按 450 生效；`migrations/0014_read_states_post_id_index.sql` 是 ledger-only/no-op，索引由 `db_prune_index_state` 状态机在窗口内创建并验证。库大小通过 `SELECT 1` 的 `meta.size_after` 读取，不使用 `PRAGMA page_count`/`dbstat`、Cloudflare REST API 或 VACUUM。
+- 首页没有搜索框；`q` 参数被忽略，仍按普通列表返回，不产生搜索错误或搜索结果。
+- 设置对话框仅保留「高亮」与「屏蔽」两个标签，支持分组/规则增删改、颜色、JSON 导出与覆盖导入。
+- 普通列表在浏览器端先应用屏蔽规则，再应用高亮规则；规则版本与缓存仍按用户作用域隔离。
+- 已读状态：登录用户写 D1 `read_states`，匿名用户写 localStorage；`POST /api/read-state` 保持现有 `{ postId }` 协议。点击卡片经 `/go?v=2#p=<post id>&u=<编码链接>` 打开原帖，外壳校验目标属于 `nodeseek.com` 或其子域后广播已读、发送回执并 `location.replace` 到原帖；服务端只返回静态外壳，不查询 D1、不重定向。
+- 卡片只显示标题、正文、用户名/板块/时间行；用户名与时间按钮点击复制并弹出 toast；右下角悬浮按钮为单个方向切换按钮。
 
 ## 本地开发
 
@@ -258,6 +177,13 @@ npm run db:migrate:local
 npm run dev
 ```
 
+`npm run dev` 使用 `wrangler.local-qa.jsonc`（占位本地 D1 与 Queue 绑定、无 Cron Triggers 与 observability，`COMMIT_VERSION` 为 `local`）。本地迁移使用该配置应用到本地 D1。提交前可运行：
+
+```bash
+npm run typecheck
+npm run qa:fixtures
+```
+
 ## CLI 部署
 
 ```bash
@@ -266,13 +192,13 @@ npx wrangler login
 npm run deploy
 ```
 
-默认按 `INGEST_MODE=inline` 部署；Queue 模式的代码阻塞项已修复，但需先用部署日志验证三 cron、CPU 与 Queue ops，并由 owner 放行后再用 `INGEST_MODE=queue npm run deploy` 切换。
+默认按 `INGEST_MODE=inline` 部署；Phase A 观察期请保持 `inline`，不要切换为 `queue`。Phase B 移除 Queue 后再按新配置部署。
 
 ## 自动 D1 失败时
 
 正常情况下不需要手动创建数据库。如果 Cloudflare GitHub 构建环境没有足够权限执行 `wrangler d1 create` 或 `wrangler d1 migrations apply`，构建日志会提示失败原因。
 
-备用 CLI 修复方式：
+备用 CLI 方式：
 
 ```bash
 npm install
@@ -281,11 +207,11 @@ npm run cf:build
 npm run deploy:generated
 ```
 
-这仍然不需要手动复制 SQL 或手动编辑 `database_id`。
+`npm run cf:build` 只做准备（创建/复用 D1 与 Queue、生成配置、应用迁移、验证表、dry-run），`npm run deploy:generated` 执行最终部署。仍然不需要手动复制 SQL 或手动编辑 `database_id`。
 
 ### 自动 Queue 创建失败时
 
-构建脚本用 `npx wrangler queues info <name>` 检查 Queue 是否存在，不存在时执行 `npx wrangler queues create <name>`；DLQ 先创建，已存在则复用。创建成功后脚本会轮询 `queues info`（最多 10 次、每次间隔 5 秒），等待 Cloudflare Queue 传播到 deploy 校验可见，避免创建后立即部署触发 `Queue ... does not exist`。如果 Workers Builds 的 token 没有 Queues 权限，构建日志会明确失败并提示对应命令，不会被静默忽略。此时先手动创建两个 Queue，再重新部署：
+构建脚本用 `npx wrangler queues info <name>` 检查 Queue 是否存在，不存在时执行 `npx wrangler queues create <name>`；DLQ 先创建，已存在则复用。创建成功后脚本会轮询 `queues info`（最多 10 次、每次间隔 5 秒），等待 Queue 传播到 deploy 校验可见，避免出现 `Queue ... does not exist`。如果 Workers Builds 的 token 没有 Queues 权限，构建日志会明确失败并提示对应命令，不会被静默忽略。此时可以先手动创建两个 Queue，再重新部署：
 
 ```bash
 npx wrangler queues create nodeseek-rss-reader-ingest-dlq
@@ -320,6 +246,8 @@ https://你的域名/health
 
 如果 Cloudflare 面板里有旧 Worker 或旧 Cron 仍在报 `D1 database ... has been deleted`，请删除旧 Worker，或在旧 Worker 的 Triggers 中禁用 Cron。
 
+可在 Workers Logs 中查看 `cron_route` 日志：仅 `*/1 * * * *` 执行同步；如平台仍触发旧表达式或未知表达式，只记录跳过，不访问 D1。管理员页面需要额外添加 `ADMIN_SECRET` Secret，见上文「管理员页面与 Secret」。
+
 ## 更新
 
 - 手动：打开你 Fork 的 GitHub 仓库，点击 `Sync fork`，然后在 Cloudflare 重新部署。
@@ -327,12 +255,12 @@ https://你的域名/health
 
 ## 注意
 
-- Cloudflare Workers 不能直接使用传统 SMTP socket，本项目使用 Brevo HTTPS API。
-- 首次同步只入库，不推送历史帖子，避免第一次部署产生大量通知。
-- RSS 抓取诊断只记录失败尝试（成功不写库）；过期失败记录由每日清理按滚动 24 小时删除。
-- 订阅只推送本次真正入库成功的新帖；已存在的帖子和重复 GUID 不会重复推送。
-- 通知按游标分批投递：每个 cron 最多 20 个 channel attempts（含 500 个匹配单元），积压最坏延迟为 `ceil((积压+新增)/20)×60s`（0 订阅无通知，100 个订阅单渠道 ≤5 分钟、双渠道 ≤10 分钟）；外部发送失败不推进游标，下一分钟重试，不会静默丢弃。
-- 通知发送前先预留推送日志预算：已启用渠道必须在发送前留出日志与游标写额度，发送后立即写 `push_logs`；若最终游标持久化没有头寸则跳过并记录日志，下一次 cron 依据 `push_logs` 去重，不会重复发送；按订阅禁用的渠道不产生日志行、也不占 20 次尝试上限。
-- 主部署流程不需要手动创建 D1，不需要手动替换 `database_id`。
-- 右下角悬浮按钮为单个方向切换按钮：向下滚动时快速到底部，向上滚动时快速到顶部；电脑端按钮贴帖子右缘，手机端贴窗口右缘。
-- 索引在首个 UTC 23:30–00:00 窗口建立并验证（与当前库大小无关），数据库达到自动清理触发阈值后会在此窗口删除最旧的帖子；索引未验证（状态 0）或状态为建索引/恢复（状态 1）时不删帖。不设年龄清理，需要保留更久请调高「数据库自动清理触发阈值（MB）」。
+- 当前为 Phase A 纯阅读器：无搜索、无订阅规则、无邮件/Telegram 通知、无推送日志、无 FTS 搜索索引，关联的页面与 API 已移除；被移除接口与 `/telegram/webhook` 返回 404，`q` 参数被忽略。旧表、旧列、旧设置行与废弃 `sync_state` 键仍保留在 D1 中但运行时不读写，待 Phase C 迁移清理；Phase A 不新增或改写迁移。
+- 当前不执行容量删帖、容量相关的 `read_states` 删除、FTS 孤儿清理或裁剪租约；容量阈值与付费版开关只用于探针、诊断和近满库写入保护。历史帖子不删除，也不做按年龄或固定 30 天的清理；后续 Phase D 才实现固定 100MB/90MB 容量策略。
+- 管理员删除用户暂时不可用，接口返回 503 维护响应（`ADMIN_USER_DELETE_DISABLED`），待 Phase C 恢复。
+- Queue 与 `INGEST_MODE=inline|queue` 仅在 Phase A 保留兼容；默认 `inline`，观察期内保持 `inline`，后续 Phase B 移除 Queue、DLQ、旧 cron 路由与相关模块。旧 `* * * * *`、`0-59 * * * *` 与未知 cron 触发只记录并安全跳过，不访问 D1、不执行同步或入队。
+- Queue 模式的首同步使用 GUID 快照与 10 分钟有界重试窗口；释放时保留 `first_sync_incomplete` 缺失 GUID 审计，已释放 GUID 在后续 producer 入队时继续被过滤，已入队的旧消息仍可正常消费入库。
+- RSS 抓取诊断只记录失败尝试（成功不写库）；过期失败记录由每日基础清理按滚动 24 小时删除。基础清理还按保留期删除过期 `read_states`、`admin_sessions` 与 `sessions`；过期 `read_states` 的保留天数由管理员设置控制。Phase A 不访问旧通知或推送表。
+- 主部署流程不需要手动创建 D1，也不需要手动替换 `database_id`；`COMMIT_VERSION` 不是 package 版本号。
+- 右下角悬浮按钮为单个方向切换按钮：向下滚动时快速到底部，向上滚动时快速到顶部；电脑端按钮贴帖子右缘，手机端按钮贴窗口右缘。
+- `/go?v=2` 与 `POST /api/read-state` 协议在 Phase A 保持不变；已读状态、高亮/屏蔽规则及其缓存继续按用户作用域隔离，HTML 仍经过清洗。

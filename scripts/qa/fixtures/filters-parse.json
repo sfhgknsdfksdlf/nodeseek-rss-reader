@@ -1,0 +1,57 @@
+{
+  "name": "filters.parseChainedRule literal #### split semantics",
+  "module": "filters",
+  "export": "parseChainedRule",
+  "cases": [
+    {
+      "name": "splits trimmed rule on literal #### separators",
+      "args": ["  A|B####C.*D####E  "],
+      "expect": { "ok": true, "segments": ["A|B", "C.*D", "E"] }
+    },
+    {
+      "name": "keeps a fifth hash attached to the following segment",
+      "args": ["a#####b"],
+      "expect": { "ok": true, "segments": ["a", "#b"] }
+    },
+    {
+      "name": "keeps two extra hashes attached to the following segment",
+      "args": ["a######b"],
+      "expect": { "ok": true, "segments": ["a", "##b"] }
+    },
+    {
+      "name": "single segment without separators is preserved",
+      "args": ["plain"],
+      "expect": { "ok": true, "segments": ["plain"] }
+    },
+    {
+      "name": "spaces around the separator stay in the adjacent segments",
+      "args": ["Alpha #### Beta"],
+      "expect": { "ok": true, "segments": ["Alpha ", " Beta"] }
+    },
+    {
+      "name": "four segments are allowed",
+      "args": ["a####b####c####d"],
+      "expect": { "ok": true, "segments": ["a", "b", "c", "d"] }
+    },
+    {
+      "name": "five segments are rejected",
+      "args": ["a####b####c####d####e"],
+      "expect": { "ok": false, "reason": "分段数量超过上限（最多 4 段）" }
+    },
+    {
+      "name": "empty leading segment is rejected",
+      "args": ["####a"],
+      "expect": { "ok": false, "reason": "分段不能为空" }
+    },
+    {
+      "name": "whitespace-only segment is rejected",
+      "args": ["a####   ####b"],
+      "expect": { "ok": false, "reason": "分段不能为空" }
+    },
+    {
+      "name": "empty rule is rejected",
+      "args": ["   "],
+      "expect": { "ok": false, "reason": "不能为空" }
+    }
+  ]
+}

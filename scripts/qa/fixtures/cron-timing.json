@@ -54,99 +54,55 @@
       "expect": false
     },
     {
-      "name": "healthy rss pull with zero elapsed time is not forced",
+      "name": "healthy rss pull is not forced",
       "export": "shouldForceCronTiming",
       "args": [
         {
           "ok": true,
-          "notificationsOk": true,
-          "notificationExternalFailure": false,
-          "strategy": "rss",
-          "fetchRetryStrategyMs": 0
+          "strategy": "rss"
         }
       ],
       "expect": false
     },
     {
-      "name": "healthy rss pull with positive retry timing is still not forced",
+      "name": "healthy run without a strategy is not forced",
       "export": "shouldForceCronTiming",
       "args": [
         {
-          "ok": true,
-          "notificationsOk": true,
-          "notificationExternalFailure": false,
-          "strategy": "rss",
-          "fetchRetryStrategyMs": 123
+          "ok": true
         }
       ],
       "expect": false
     },
     {
-      "name": "browser retry success forces timing even when fetchRetryStrategyMs is 0",
+      "name": "browser retry success forces timing",
       "export": "shouldForceCronTiming",
       "args": [
         {
           "ok": true,
-          "notificationsOk": true,
-          "notificationExternalFailure": false,
-          "strategy": "browser",
-          "fetchRetryStrategyMs": 0
+          "strategy": "browser"
         }
       ],
       "expect": true
     },
     {
-      "name": "browser retry success forces timing with positive fetchRetryStrategyMs",
-      "export": "shouldForceCronTiming",
-      "args": [
-        {
-          "ok": true,
-          "notificationsOk": true,
-          "notificationExternalFailure": false,
-          "strategy": "browser",
-          "fetchRetryStrategyMs": 456
-        }
-      ],
-      "expect": true
-    },
-    {
-      "name": "failed sync forces timing",
+      "name": "failed rss sync forces timing",
       "export": "shouldForceCronTiming",
       "args": [
         {
           "ok": false,
-          "notificationsOk": true,
-          "notificationExternalFailure": false,
-          "strategy": "browser",
-          "fetchRetryStrategyMs": 0
+          "strategy": "rss"
         }
       ],
       "expect": true
     },
     {
-      "name": "notification processing failure forces timing",
+      "name": "failed browser sync forces timing",
       "export": "shouldForceCronTiming",
       "args": [
         {
-          "ok": true,
-          "notificationsOk": false,
-          "notificationExternalFailure": false,
-          "strategy": "rss",
-          "fetchRetryStrategyMs": 0
-        }
-      ],
-      "expect": true
-    },
-    {
-      "name": "notification external provider failure forces timing",
-      "export": "shouldForceCronTiming",
-      "args": [
-        {
-          "ok": true,
-          "notificationsOk": true,
-          "notificationExternalFailure": true,
-          "strategy": "rss",
-          "fetchRetryStrategyMs": 0
+          "ok": false,
+          "strategy": "browser"
         }
       ],
       "expect": true

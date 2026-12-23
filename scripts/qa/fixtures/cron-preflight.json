@@ -10,10 +10,6 @@
           "stateRow": {
             "index_value": null,
             "index_updated_at": null,
-            "active_value": null,
-            "blocked_value": null,
-            "orphans_value": null,
-            "search_complete": null,
             "first_sync_done": null
           },
           "settingsRows": [],
@@ -22,10 +18,6 @@
       ],
       "expect": {
         "indexState": { "value": "0", "raw": "", "updatedAt": "", "present": false, "invalid": false },
-        "pruneActive": false,
-        "blockedFull": false,
-        "ftsOrphansPending": false,
-        "searchComplete": 0,
         "firstSyncDone": false,
         "firstSyncDoneValue": null,
         "firstSyncIncomplete": null,
@@ -45,10 +37,6 @@
       ],
       "expect": {
         "indexState": { "value": "0", "raw": "", "updatedAt": "", "present": false, "invalid": false },
-        "pruneActive": false,
-        "blockedFull": false,
-        "ftsOrphansPending": false,
-        "searchComplete": 0,
         "firstSyncDone": false,
         "firstSyncDoneValue": null,
         "firstSyncIncomplete": null,
@@ -64,10 +52,6 @@
           "stateRow": {
             "index_value": "garbage",
             "index_updated_at": "2026-12-14T23:30:00.000Z",
-            "active_value": "1",
-            "blocked_value": "1",
-            "orphans_value": "1",
-            "search_complete": 1,
             "first_sync_done": "1"
           },
           "settingsRows": [
@@ -79,10 +63,6 @@
       ],
       "expect": {
         "indexState": { "value": "0", "raw": "garbage", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": true },
-        "pruneActive": true,
-        "blockedFull": true,
-        "ftsOrphansPending": true,
-        "searchComplete": 1,
         "firstSyncDone": true,
         "firstSyncDoneValue": "1",
         "firstSyncIncomplete": null,
@@ -98,10 +78,6 @@
           "stateRow": {
             "index_value": "2",
             "index_updated_at": "",
-            "active_value": null,
-            "blocked_value": null,
-            "orphans_value": null,
-            "search_complete": 0,
             "first_sync_done": "0"
           },
           "settingsRows": [],
@@ -110,10 +86,6 @@
       ],
       "expect": {
         "indexState": { "value": "2", "raw": "2", "updatedAt": "", "present": true, "invalid": false },
-        "pruneActive": false,
-        "blockedFull": false,
-        "ftsOrphansPending": false,
-        "searchComplete": 0,
         "firstSyncDone": true,
         "firstSyncDoneValue": "0",
         "firstSyncIncomplete": null,
@@ -129,10 +101,6 @@
           "stateRow": {
             "index_value": null,
             "index_updated_at": null,
-            "active_value": null,
-            "blocked_value": null,
-            "orphans_value": null,
-            "search_complete": null,
             "first_sync_done": null
           },
           "settingsRows": [{ "key": "db_prune_limit_mb", "value": "700" }],
@@ -141,10 +109,6 @@
       ],
       "expect": {
         "indexState": { "value": "0", "raw": "", "updatedAt": "", "present": false, "invalid": false },
-        "pruneActive": false,
-        "blockedFull": false,
-        "ftsOrphansPending": false,
-        "searchComplete": 0,
         "firstSyncDone": false,
         "firstSyncDoneValue": null,
         "firstSyncIncomplete": null,
@@ -160,10 +124,6 @@
           "stateRow": {
             "index_value": null,
             "index_updated_at": null,
-            "active_value": null,
-            "blocked_value": null,
-            "orphans_value": null,
-            "search_complete": null,
             "first_sync_done": null
           },
           "settingsRows": [],
@@ -172,10 +132,6 @@
       ],
       "expect": {
         "indexState": { "value": "0", "raw": "", "updatedAt": "", "present": false, "invalid": false },
-        "pruneActive": false,
-        "blockedFull": false,
-        "ftsOrphansPending": false,
-        "searchComplete": 0,
         "firstSyncDone": false,
         "firstSyncDoneValue": null,
         "firstSyncIncomplete": null,
@@ -191,10 +147,6 @@
           "stateRow": {
             "index_value": null,
             "index_updated_at": null,
-            "active_value": null,
-            "blocked_value": null,
-            "orphans_value": null,
-            "search_complete": null,
             "first_sync_done": null
           },
           "settingsRows": [],
@@ -203,10 +155,6 @@
       ],
       "expect": {
         "indexState": { "value": "0", "raw": "", "updatedAt": "", "present": false, "invalid": false },
-        "pruneActive": false,
-        "blockedFull": false,
-        "ftsOrphansPending": false,
-        "searchComplete": 0,
         "firstSyncDone": false,
         "firstSyncDoneValue": null,
         "firstSyncIncomplete": null,
@@ -222,10 +170,6 @@
           "stateRow": {
             "index_value": "2",
             "index_updated_at": "2026-12-15T00:00:00.000Z",
-            "active_value": null,
-            "blocked_value": null,
-            "orphans_value": null,
-            "search_complete": 1,
             "first_sync_done": "1",
             "first_sync_incomplete": "{\"reason\":\"timeout_released\",\"startedAt\":\"2026-12-15T00:00:00.000Z\",\"releasedAt\":\"2026-12-15T00:10:00.000Z\",\"missingGuids\":[\"old-guid\"]}",
             "last_cleanup_at": "2026-12-15T00:00:00.000Z"
@@ -236,10 +180,6 @@
       ],
       "expect": {
         "indexState": { "value": "2", "raw": "2", "updatedAt": "2026-12-15T00:00:00.000Z", "present": true, "invalid": false },
-        "pruneActive": false,
-        "blockedFull": false,
-        "ftsOrphansPending": false,
-        "searchComplete": 1,
         "firstSyncDone": true,
         "firstSyncDoneValue": "1",
         "firstSyncIncomplete": "{\"reason\":\"timeout_released\",\"startedAt\":\"2026-12-15T00:00:00.000Z\",\"releasedAt\":\"2026-12-15T00:10:00.000Z\",\"missingGuids\":[\"old-guid\"]}",

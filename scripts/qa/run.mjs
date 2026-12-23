@@ -57,7 +57,8 @@ function canonical(value) {
   return JSON.stringify(normalise(value));
 }
 
-// JSON cannot carry Date/NaN/undefined, so fixtures encode them with sentinels:
+// JSON cannot carry Date/NaN/undefined, so fixtures encode them in args and
+// expected values with sentinels:
 // { "$date": "<iso>" }, { "$nan": true }, { "$undefined": true }.
 function materialize(value) {
   if (Array.isArray(value)) return value.map(materialize);
@@ -107,7 +108,7 @@ function runCase(label, target, testCase, index) {
   const caseName =
     typeof testCase.name === "string" && testCase.name.trim() ? testCase.name : `case ${index + 1}`;
   const args = Array.isArray(testCase.args) ? testCase.args.map(materialize) : [];
-  const expected = canonical(testCase.expect);
+  const expected = canonical(materialize(testCase.expect));
 
   let actual;
   try {

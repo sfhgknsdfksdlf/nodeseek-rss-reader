@@ -1,0 +1,259 @@
+{
+  "name": "prune retained capacity-probe decisions and thresholds",
+  "module": "prune",
+  "export": "decideMaxNewPosts",
+  "cases": [
+    {
+      "name": "free plan at the five-post threshold does not cap",
+      "args": [{ "sizeBytes": 498000000, "paid": false }],
+      "expect": { "$undefined": true }
+    },
+    {
+      "name": "free plan one byte above the five-post threshold caps to 5",
+      "args": [{ "sizeBytes": 498000001, "paid": false }],
+      "expect": 5
+    },
+    {
+      "name": "free plan far above its threshold caps to 5",
+      "args": [{ "sizeBytes": 9000000000, "paid": false }],
+      "expect": 5
+    },
+    {
+      "name": "paid plan at the five-post threshold does not cap",
+      "args": [{ "sizeBytes": 9998000000, "paid": true }],
+      "expect": { "$undefined": true }
+    },
+    {
+      "name": "paid plan one byte above the five-post threshold caps to 5",
+      "args": [{ "sizeBytes": 9998000001, "paid": true }],
+      "expect": 5
+    },
+    {
+      "name": "unknown plan uses the paid boundary below it",
+      "args": [{ "sizeBytes": 9997999999, "paid": null }],
+      "expect": { "$undefined": true }
+    },
+    {
+      "name": "unknown plan uses the paid boundary above it",
+      "args": [{ "sizeBytes": 9998000001, "paid": null }],
+      "expect": 5
+    },
+    {
+      "name": "missing size does not cap",
+      "args": [{ "sizeBytes": null, "paid": false }],
+      "expect": { "$undefined": true }
+    },
+    {
+      "name": "non-finite size does not cap",
+      "args": [{ "sizeBytes": { "$nan": true }, "paid": false }],
+      "expect": { "$undefined": true }
+    },
+    {
+      "name": "negative size does not cap",
+      "args": [{ "sizeBytes": -1, "paid": false }],
+      "expect": { "$undefined": true }
+    },
+
+    {
+      "name": "free 480MB thresholds",
+      "export": "pruneThresholds",
+      "args": [480, false],
+      "expect": { "limitBytes": 480000000, "targetBytes": 450000000 }
+    },
+    {
+      "name": "free explicit 450MB thresholds",
+      "export": "pruneThresholds",
+      "args": [450, false],
+      "expect": { "limitBytes": 450000000, "targetBytes": 420000000 }
+    },
+    {
+      "name": "paid 9850MB thresholds keep the 9000MB target",
+      "export": "pruneThresholds",
+      "args": [9850, true],
+      "expect": { "limitBytes": 9850000000, "targetBytes": 9000000000 }
+    },
+    {
+      "name": "paid 9100MB trigger still targets 9000MB",
+      "export": "pruneThresholds",
+      "args": [9100, true],
+      "expect": { "limitBytes": 9100000000, "targetBytes": 9000000000 }
+    },
+    {
+      "name": "paid trigger at 9000MB uses the 30MB hysteresis",
+      "export": "pruneThresholds",
+      "args": [9000, true],
+      "expect": { "limitBytes": 9000000000, "targetBytes": 8970000000 }
+    },
+    {
+      "name": "paid 5000MB trigger uses the 30MB hysteresis",
+      "export": "pruneThresholds",
+      "args": [5000, true],
+      "expect": { "limitBytes": 5000000000, "targetBytes": 4970000000 }
+    },
+    {
+      "name": "minimum 100MB free thresholds",
+      "export": "pruneThresholds",
+      "args": [100, false],
+      "expect": { "limitBytes": 100000000, "targetBytes": 70000000 }
+    },
+
+    {
+      "name": "clamp missing value to free default",
+      "export": "clampDbPruneLimitMb",
+      "args": [],
+      "expect": 480
+    },
+    {
+      "name": "clamp missing value to paid default",
+      "export": "clampDbPruneLimitMb",
+      "args": [null, true],
+      "expect": 9850
+    },
+    {
+      "name": "clamp floors a decimal string",
+      "export": "clampDbPruneLimitMb",
+      "args": ["455.9", false],
+      "expect": 455
+    },
+    {
+      "name": "clamp falls back on non-numeric text",
+      "export": "clampDbPruneLimitMb",
+      "args": ["abc", false],
+      "expect": 480
+    },
+    {
+      "name": "clamp falls back on whitespace",
+      "export": "clampDbPruneLimitMb",
+      "args": ["   ", false],
+      "expect": 480
+    },
+    {
+      "name": "clamp fallback uses paid default when paid",
+      "export": "clampDbPruneLimitMb",
+      "args": [{ "$nan": true }, true],
+      "expect": 9850
+    },
+    {
+      "name": "clamp upper bound",
+      "export": "clampDbPruneLimitMb",
+      "args": [99999, false],
+      "expect": 9850
+    },
+    {
+      "name": "clamp lower bound",
+      "export": "clampDbPruneLimitMb",
+      "args": [50, false],
+      "expect": 100
+    },
+    {
+      "name": "clamp negative value to lower bound",
+      "export": "clampDbPruneLimitMb",
+      "args": [-5, false],
+      "expect": 100
+    },
+    {
+      "name": "decode legacy 450 as 480 on free",
+      "export": "decodeStoredPruneLimitMb",
+      "args": ["450", false],
+      "expect": 480
+    },
+    {
+      "name": "decode legacy 450 as 480 on paid",
+      "export": "decodeStoredPruneLimitMb",
+      "args": ["450", true],
+      "expect": 480
+    },
+    {
+      "name": "decode re-saved 450.0 stays 450",
+      "export": "decodeStoredPruneLimitMb",
+      "args": ["450.0", false],
+      "expect": 450
+    },
+    {
+      "name": "decode normal stored value",
+      "export": "decodeStoredPruneLimitMb",
+      "args": ["600", false],
+      "expect": 600
+    },
+    {
+      "name": "encode 450 as 450.0 on free",
+      "export": "encodePruneLimitMb",
+      "args": [450, false],
+      "expect": "450.0"
+    },
+    {
+      "name": "encode 450 as 450.0 on paid",
+      "export": "encodePruneLimitMb",
+      "args": [450, true],
+      "expect": "450.0"
+    },
+    {
+      "name": "encode a normal integer",
+      "export": "encodePruneLimitMb",
+      "args": [449, false],
+      "expect": "449"
+    },
+    {
+      "name": "encode clamps underflow",
+      "export": "encodePruneLimitMb",
+      "args": [50, false],
+      "expect": "100"
+    },
+    {
+      "name": "encode clamps overflow",
+      "export": "encodePruneLimitMb",
+      "args": [99999, false],
+      "expect": "9850"
+    },
+    {
+      "name": "encode missing value uses plan default",
+      "export": "encodePruneLimitMb",
+      "args": [null, true],
+      "expect": "9850"
+    },
+    {
+      "name": "encode non-numeric value uses free default",
+      "export": "encodePruneLimitMb",
+      "args": ["abc", false],
+      "expect": "480"
+    },
+
+    {
+      "name": "utc day string at end of day",
+      "export": "utcDayString",
+      "args": [{ "$date": "2026-12-14T23:59:59.999Z" }],
+      "expect": "2026-12-14"
+    },
+    {
+      "name": "utc day string at midnight",
+      "export": "utcDayString",
+      "args": [{ "$date": "2026-12-15T00:00:00.000Z" }],
+      "expect": "2026-12-15"
+    },
+
+    {
+      "name": "detects free-tier daily write quota message",
+      "export": "isDailyWriteQuotaError",
+      "args": ["Exceeded D1's free tier daily row write limit"],
+      "expect": true
+    },
+    {
+      "name": "detects maximum rows written message",
+      "export": "isDailyWriteQuotaError",
+      "args": ["exceeded maximum allowed rows written"],
+      "expect": true
+    },
+    {
+      "name": "detects rows-written-per-day message with extra spacing",
+      "export": "isDailyWriteQuotaError",
+      "args": ["Rows   written per day limit EXCEEDED"],
+      "expect": true
+    },
+    {
+      "name": "ignores unrelated errors",
+      "export": "isDailyWriteQuotaError",
+      "args": ["some other error"],
+      "expect": false
+    }
+  ]
+}

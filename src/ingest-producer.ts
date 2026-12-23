@@ -1,7 +1,7 @@
 // Queue-mode RSS producer (INGEST_MODE=queue).
 //
 // The sync cron keeps fetch + diagnosis + status writes, but hands the raw
-// item chunks to the consumer instead of parsing/sanitizing/inserting/FTS.
+// item chunks to the consumer instead of parsing/sanitizing/inserting.
 // Everything that must happen before enqueue (feed-internal dedupe, posts.guid
 // existence prefilter, maxNewPosts cap, first-sync snapshot) is pure and shared
 // with the fixtures.
@@ -10,11 +10,10 @@
 // bounded-retry window start) is persisted in one batch before anything is
 // dispatched, bootstrap rounds only dispatch snapshot items under maxNewPosts,
 // and posts outside the snapshot are dispatched only after the atomic
-// completion batch has moved the notification cursor past every committed post.
-// After FIRST_SYNC_RETRY_WINDOW_MS the producer releases the first sync: it
-// records the still-missing snapshot GUIDs as notification exclusions, advances
-// the cursor, and dispatches posts outside the snapshot so a permanently
-// skipped item cannot block notifications forever.
+// completion batch has marked first_sync_done. After FIRST_SYNC_RETRY_WINDOW_MS
+// the producer releases the first sync: it records the still-missing snapshot
+// GUIDs in first_sync_incomplete, marks first_sync_done, and dispatches posts
+// outside the snapshot so a permanently skipped item cannot block the feed.
 import { nowIso, one } from "./db";
 import {
   FIRST_SYNC_INCOMPLETE_KEY,
@@ -26,7 +25,6 @@ import {
 import { buildIngestMessages, chunkMessagesForSend, INGEST_HARD_BYTES, type IngestItem, type IngestMessageV1 } from "./ingest-message";
 import { cheapGuid, fetchRssXml, persistSyncFailure, persistSyncSuccess, queryExistingGuids, splitItemChunks } from "./rss";
 import type { RssSyncTiming, SafeRssSyncResult } from "./rss";
-import type { AbcdStageFn } from "./abcd-stages";
 import type { Env } from "./types";
 
 const DEFAULT_RSS_URL = "https://rss.nodeseek.com/";
@@ -55,9 +53,6 @@ export function isFirstSyncWindowExpired(startedAt: string | null, now: number):
   if (started === null) return false;
   return now - started >= FIRST_SYNC_RETRY_WINDOW_MS;
 }
-const NOTIFICATION_CURSOR_POST_ID = "notification_cursor_post_id";
-const NOTIFICATION_CURSOR_SUBSCRIPTION_ID = "notification_cursor_subscription_id";
-const NOTIFICATION_CURSOR_CHANNEL = "notification_cursor_channel";
 
 function uniqueGuids(...lists: string[][]): string[] {
   const seen = new Set<string>();
@@ -320,39 +315,26 @@ async function writeFirstSyncSnapshot(env: Env, snapshot: string[], startedAt: s
   ]);
 }
 
-// One atomic batch: point the notification frontier at the newest committed
-// post (the notify cron treats the cursor as "next id to process"), enable
-// notifications, and drop the bootstrap bookkeeping. The cursor is derived in
-// SQL inside the batch so it cannot be split from completion by a concurrent
-// insert. The cursor writes are gated on the not-done state so a duplicate
-// completion can neither rewind nor advance an already-moving cursor.
+// One atomic completion batch: mark first_sync_done, drop bootstrap bookkeeping,
+// and keep a timeout-release audit if one already exists.
 async function completeFirstSync(env: Env): Promise<void> {
   const updatedAt = nowIso();
-  const cursorGuard = "WHERE NOT EXISTS (SELECT 1 FROM sync_state WHERE key = 'first_sync_done' AND value = '1')";
   await env.DB.batch([
-    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, CAST((SELECT COALESCE(MAX(id), 0) + 1 FROM posts) AS TEXT), ? ${cursorGuard}`).bind(NOTIFICATION_CURSOR_POST_ID, updatedAt),
-    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, ?, ? ${cursorGuard}`).bind(NOTIFICATION_CURSOR_SUBSCRIPTION_ID, "0", updatedAt),
-    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, ?, ? ${cursorGuard}`).bind(NOTIFICATION_CURSOR_CHANNEL, "", updatedAt),
     upsertStateStatement(env, "first_sync_done", "1", updatedAt),
     env.DB.prepare("DELETE FROM sync_state WHERE key IN (?, ?)").bind(FIRST_SYNC_GUIDS_KEY, FIRST_SYNC_STARTED_AT_KEY),
     env.DB.prepare("DELETE FROM sync_state WHERE key = ? AND value NOT LIKE ?").bind(FIRST_SYNC_INCOMPLETE_KEY, '%"reason":"timeout_released"%')
   ]);
 }
 
-// Timeout release: identical completion shape, but the notification frontier is
-// advanced before any normal message is dispatched and the still-missing
-// snapshot GUIDs are written into the exclusion audit instead of being awaited
-// forever. Every write but `first_sync_done` is gated on the not-done state, so
-// a concurrent normal completion cannot be overwritten with a stale release
-// audit and a duplicate release cannot rewind the advanced cursor.
+// Timeout release: mark first_sync_done, record the still-missing snapshot
+// GUIDs in the exclusion audit unless completion already happened, and drop
+// the bootstrap snapshot. The audit write is gated on the not-done state so a
+// concurrent normal completion cannot be overwritten with a stale release audit.
 async function releaseFirstSync(env: Env, startedAt: string, missingGuids: string[]): Promise<void> {
   const updatedAt = nowIso();
-  const cursorGuard = "WHERE NOT EXISTS (SELECT 1 FROM sync_state WHERE key = 'first_sync_done' AND value = '1')";
   await env.DB.batch([
-    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, CAST((SELECT COALESCE(MAX(id), 0) + 1 FROM posts) AS TEXT), ? ${cursorGuard}`).bind(NOTIFICATION_CURSOR_POST_ID, updatedAt),
-    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, ?, ? ${cursorGuard}`).bind(NOTIFICATION_CURSOR_SUBSCRIPTION_ID, "0", updatedAt),
-    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, ?, ? ${cursorGuard}`).bind(NOTIFICATION_CURSOR_CHANNEL, "", updatedAt),
-    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, ?, ? ${cursorGuard}`).bind(FIRST_SYNC_INCOMPLETE_KEY, buildTimeoutReleaseDetail(startedAt, updatedAt, missingGuids), updatedAt),
+    env.DB.prepare(`INSERT OR REPLACE INTO sync_state (key, value, updated_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM sync_state WHERE key = 'first_sync_done' AND value = '1')`)
+      .bind(FIRST_SYNC_INCOMPLETE_KEY, buildTimeoutReleaseDetail(startedAt, updatedAt, missingGuids), updatedAt),
     upsertStateStatement(env, "first_sync_done", "1", updatedAt),
     env.DB.prepare("DELETE FROM sync_state WHERE key IN (?, ?)").bind(FIRST_SYNC_GUIDS_KEY, FIRST_SYNC_STARTED_AT_KEY)
   ]);
@@ -376,17 +358,9 @@ function emptyTimings(): RssSyncTiming {
   return { fetchRssMs: 0, fetchFirstStrategyMs: 0, fetchRetryStrategyMs: 0, parseItemsMs: 0, parseItemCount: 0, prepareInsertMs: 0, insertBindRunMs: 0, insertNewCount: 0, insertExistingCount: 0, insertLoopMs: 0, insertPostsMs: 0, writeSyncStateMs: 0, totalMs: 0 };
 }
 
-export async function sendMessages(env: Env, messages: IngestMessageV1[], stage?: AbcdStageFn): Promise<void> {
-  let firstBatch = true;
+export async function sendMessages(env: Env, messages: IngestMessageV1[]): Promise<void> {
   for (const group of chunkMessagesForSend(messages)) {
-    const requests = group.map((body) => ({ body }));
-    if (firstBatch) {
-      // send_batch records that a sendBatch was attempted, so a later group
-      // failing still shows that the earlier messages went out.
-      stage?.("send_batch");
-      firstBatch = false;
-    }
-    await env.INGEST_QUEUE.sendBatch(requests);
+    await env.INGEST_QUEUE.sendBatch(group.map((body) => ({ body })));
   }
 }
 
@@ -395,41 +369,30 @@ export interface FirstSyncHint {
   releasedGuids: string[];
 }
 
-export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; stage?: AbcdStageFn; firstSyncHint?: FirstSyncHint }): Promise<SafeRssSyncResult> {
+export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; firstSyncHint?: FirstSyncHint }): Promise<SafeRssSyncResult> {
   const startedAt = Date.now();
   const rssUrl = env.RSS_URL || DEFAULT_RSS_URL;
   const maxNewPosts = options?.maxNewPosts ?? null;
-  const stage = options?.stage;
   const firstSyncHint = options?.firstSyncHint;
   try {
     if (!env.INGEST_QUEUE) throw new Error("INGEST_QUEUE binding is missing; INGEST_MODE=queue requires a Queue producer");
-    stage?.("fetch");
     const { xml, strategy, timings: fetchTimings } = await fetchRssXml(env, rssUrl);
-    stage?.("split");
     const chunks = splitItemChunks(xml);
     const guidStartedAt = Date.now();
-    stage?.("cheap_guid");
     const guids = chunks.map((chunk) => cheapGuid(chunk));
     const guidExtractMs = Date.now() - guidStartedAt;
-    stage?.("unique_feed");
     const feedGuids = uniqueGuids(guids);
-    stage?.("first_state");
     const firstState: FirstSyncState = firstSyncHint?.done
       ? { done: true, guids: [], startedAt: null, releasedGuids: uniqueGuids(firstSyncHint.releasedGuids) }
       : await loadFirstSyncState(env);
     // During bootstrap the probe also covers persisted snapshot GUIDs that have
     // already rolled out of the feed; otherwise completion could never be seen.
     const probeGuids = firstState.done ? feedGuids : uniqueGuids(feedGuids, firstState.guids);
-    stage?.("probe_existing");
     const existingGuids = Array.from(await queryExistingGuids(env, probeGuids));
     const syncRunId = crypto.randomUUID();
     const maxItems = resolveIngestItemsPerMessage(env.INGEST_ITEMS_PER_MESSAGE);
-    const build = (items: IngestItem[], firstSyncCandidate: boolean, cap: number | null) => {
-      // pack_utf8 belongs to the packing step itself: a branch that never calls
-      // build (an empty first feed) must not mark it.
-      stage?.("pack_utf8");
-      return buildIngestMessages(items, { syncRunId, feedUrl: rssUrl, firstSyncCandidate, maxNewPosts: cap, maxItems });
-    };
+    const build = (items: IngestItem[], firstSyncCandidate: boolean, cap: number | null) =>
+      buildIngestMessages(items, { syncRunId, feedUrl: rssUrl, firstSyncCandidate, maxNewPosts: cap, maxItems });
 
     let messages: IngestMessageV1[] = [];
     let oversize: IngestItem[] = [];
@@ -448,33 +411,27 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
       firstSyncStartedAt = nowIso();
       // Snapshot + window start first, dispatch second: a failed write throws
       // below, so the catch path records last_sync_error and no message is sent.
-      stage?.("snapshot_write_or_repair");
       await writeFirstSyncSnapshot(env, snapshot, firstSyncStartedAt);
     } else if (!firstState.done && snapshot.length > 0 && !isValidFirstSyncStart(firstSyncStartedAt)) {
       // The snapshot predates the window key (or the key is malformed); repair
       // it to now so a bad value is never treated as an already-expired window.
       firstSyncStartedAt = nowIso();
-      stage?.("snapshot_write_or_repair");
       await writeState(env, FIRST_SYNC_STARTED_AT_KEY, firstSyncStartedAt);
     }
     const firstSyncStart = firstSyncStartedAt ?? nowIso();
     const windowExpired = isFirstSyncWindowExpired(firstSyncStart, Date.now());
     let firstSyncReleased = false;
 
-    stage?.("bootstrap_or_normal_select");
     if (!firstState.done && snapshot.length === 0) {
-      // Empty first feed: nothing to import; notifications start later.
+      // Empty first feed: nothing to import; future posts dispatch normally.
       await completeFirstSync(env);
     } else if (!firstState.done) {
-      stage?.("cap");
       const plan = planBootstrapEnqueue({ snapshotGuids: snapshot, chunks, guids, existingGuids, maxNewPosts });
       prefilterInvalid = plan.invalidCount;
       if (plan.allPresent) {
         // Completion must land before this round's non-snapshot posts.
         await completeFirstSync(env);
-        stage?.("released_filter");
         const filtered = filterReleasedChunks(chunks, guids, new Set(firstState.releasedGuids));
-        stage?.("cap");
         const normal = planEnqueueTargets({ ...filtered, existingGuids, maxNewPosts });
         const built = build(normal.items, false, maxNewPosts);
         messages = built.messages;
@@ -487,15 +444,13 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
         snapshotMissing = plan.missingGuids;
         cappedCount = plan.cappedCount;
         if (windowExpired) {
-          // Release before dispatch: the notification cursor must move past the
-          // newest committed post before any post outside the snapshot is sent.
+          // Release before dispatch: missing snapshot GUIDs become exclusions
+          // and normal posts outside the snapshot are sent from this round on.
           const releasedGuids = uniqueGuids(plan.missingGuids);
           await releaseFirstSync(env, firstSyncStart, releasedGuids);
           firstSyncReleased = true;
           console.warn("first_sync_timeout_released", JSON.stringify({ missing: releasedGuids.length }));
-          stage?.("released_filter");
           const filtered = filterReleasedChunks(chunks, guids, new Set(releasedGuids));
-          stage?.("cap");
           const normal = planEnqueueTargets({ ...filtered, existingGuids, maxNewPosts });
           const built = build(normal.items, false, maxNewPosts);
           messages = built.messages;
@@ -517,9 +472,7 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
         }
       }
     } else {
-      stage?.("released_filter");
       const filtered = filterReleasedChunks(chunks, guids, new Set(firstState.releasedGuids));
-      stage?.("cap");
       const plan = planEnqueueTargets({ ...filtered, existingGuids, maxNewPosts });
       prefilterInvalid = plan.invalidCount;
       const built = build(plan.items, false, maxNewPosts);
@@ -537,7 +490,6 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
       console.warn("rss_enqueue_capped", JSON.stringify({ cap: maxNewPosts, capped: cappedCount }));
     }
     if (oversize.length > 0) {
-      stage?.("oversize");
       // A single item above the hard byte limit cannot be transported without
       // truncating the body; recording it is the explicit, non-silent fallback.
       const detail = `rss_ingest_oversize: ${oversize.length} item(s) exceed ${INGEST_HARD_BYTES} bytes`;
@@ -551,16 +503,11 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
 
     let enqueuedItems = 0;
     for (const message of messages) enqueuedItems += message.items.length;
-    if (messages.length > 0) {
-      stage?.("send_groups");
-      await sendMessages(env, messages, stage);
-    }
+    if (messages.length > 0) await sendMessages(env, messages);
     if (snapshotMissing.length > 0 && snapshotUnreachable.length > 0) {
-      stage?.("bootstrap_diagnostic");
       await recordFirstSyncIncomplete(env, snapshotMissing.length, snapshotRequeued);
     }
 
-    stage?.("sync_status");
     const writeStateStartedAt = Date.now();
     await persistSyncSuccess(env, strategy, { markFirstSyncDone: false });
     const writeSyncStateMs = Date.now() - writeStateStartedAt;
@@ -588,7 +535,6 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
         fullParseMs: 0,
         fullParseCount: 0,
         guidMismatchCount: 0,
-        indexFailureCount: 0,
         enqueuedItems,
         enqueuedMessages: messages.length
       },
@@ -597,7 +543,6 @@ export async function enqueueRss(env: Env, options?: { maxNewPosts?: number; sta
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("RSS enqueue failed", message);
-    stage?.("sync_status");
     try {
       await persistSyncFailure(env, message);
     } catch (stateError) {

@@ -11,8 +11,7 @@
     "db:migrate:local": "wrangler d1 migrations apply nodeseek-rss-reader --local --config wrangler.local-qa.jsonc",
     "db:migrate": "wrangler d1 migrations apply nodeseek-rss-reader --remote",
     "typecheck": "tsc --noEmit",
-    "qa:fixtures": "node scripts/qa/run.mjs",
-    "qa:abcd:async": "node scripts/qa/abcd-async.mjs"
+    "qa:fixtures": "node scripts/qa/run.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260424.0",

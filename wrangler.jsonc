@@ -4,7 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-04-24",
   "triggers": {
-    "crons": ["*/1 * * * *", "* * * * *", "0-59 * * * *"]
+    "crons": ["*/1 * * * *"]
   },
   "observability": {
     "enabled": true,

@@ -1,12 +1,11 @@
-// First-sync timeout release helpers (pure, shared by the producer, the
-// notification cron, and the fixtures).
+// First-sync timeout release helpers (pure, shared by the Queue producer and
+// fixtures).
 //
 // The bounded first-sync retry window prevents a permanently missing snapshot
-// GUID from blocking notifications forever. When the window expires we release
-// the first sync atomically and record the still-missing snapshot GUIDs in
-// `sync_state.first_sync_incomplete`; the notification cron excludes exactly
-// those GUIDs if they are inserted later, so historical posts can still land in
-// D1 without ever being pushed as new.
+// GUID from blocking the feed forever. When the window expires we release the
+// first sync atomically and record the still-missing snapshot GUIDs in
+// `sync_state.first_sync_incomplete`; later producer rounds filter those GUIDs
+// so they are never dispatched again.
 export const FIRST_SYNC_INCOMPLETE_KEY = "first_sync_incomplete";
 export const FIRST_SYNC_RELEASE_REASON = "timeout_released";
 const MAX_RELEASE_GUIDS = 50;
@@ -62,8 +61,7 @@ export function parseTimeoutReleaseGuids(raw: string | null): string[] {
   return guids;
 }
 
-// The audit value is the only record that a GUID must never be notified, so it
-// is bounded and deduped exactly like the parser's output.
+// The audit value is the bounded, deduped record used to filter released GUIDs.
 export function buildTimeoutReleaseDetail(startedAt: string, releasedAt: string, missingGuids: string[]): string {
   const seen = new Set<string>();
   const bounded: string[] = [];

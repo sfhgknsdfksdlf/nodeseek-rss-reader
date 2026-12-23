@@ -27,12 +27,6 @@ interface ValidatedHighlightGroup {
   patterns: string[];
 }
 
-interface ValidatedSubscriptionRule {
-  pattern: string;
-  sendEmail: boolean;
-  sendTelegram: boolean;
-}
-
 type ImportOutcome<T> = { ok: true; value: T } | { ok: false; response: Response };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -173,40 +167,6 @@ export function validateBlockImport(body: unknown): { ok: true; value: string[] 
   return { ok: true, value: validPatterns };
 }
 
-export function validateSubscriptionImport(body: unknown): { ok: true; value: ValidatedSubscriptionRule[] } | { ok: false; error: ImportHttpError } {
-  if (!isRecord(body)) return { ok: false, error: semanticError([{ field: "body", index: -1, reason: "请求体必须是 JSON 对象" }]) };
-  const rawRules = body.rules;
-  if (rawRules === undefined) return { ok: false, error: semanticError([{ field: "rules", index: -1, reason: "缺少 rules 数组" }]) };
-  if (!Array.isArray(rawRules)) return { ok: false, error: semanticError([{ field: "rules", index: -1, reason: "必须是数组" }]) };
-  const rules: unknown[] = rawRules;
-  const details: ImportValidationErrorDetail[] = [];
-  const validated: ValidatedSubscriptionRule[] = [];
-  for (const [ruleIndex, rawRule] of rules.entries()) {
-    if (!isRecord(rawRule)) {
-      details.push({ field: `rules[${ruleIndex}]`, index: ruleIndex, reason: "必须是对象" });
-      continue;
-    }
-    let sendEmail = true;
-    let sendTelegram = true;
-    if (rawRule.sendEmail !== undefined) {
-      if (typeof rawRule.sendEmail === "boolean") sendEmail = rawRule.sendEmail;
-      else details.push({ field: `rules[${ruleIndex}].sendEmail`, index: ruleIndex, reason: "必须是布尔值" });
-    }
-    if (rawRule.sendTelegram !== undefined) {
-      if (typeof rawRule.sendTelegram === "boolean") sendTelegram = rawRule.sendTelegram;
-      else details.push({ field: `rules[${ruleIndex}].sendTelegram`, index: ruleIndex, reason: "必须是布尔值" });
-    }
-    const result = validatePattern(rawRule.pattern, `rules[${ruleIndex}].pattern`, ruleIndex);
-    if (result.ok) validated.push({ pattern: result.pattern, sendEmail, sendTelegram });
-    else details.push(result.detail);
-  }
-  if (details.length > 0) return { ok: false, error: semanticError(details) };
-  if (validated.length > IMPORT_MAX_TOTAL_RULES) {
-    return { ok: false, error: semanticError([{ field: "rules", index: -1, reason: "规则总数超过上限（最多 5000 条）" }]) };
-  }
-  return { ok: true, value: validated };
-}
-
 // Single shared entry point per import type: strict body parse + validation.
 // On failure the returned Response is ready to send and no D1 call has happened.
 export async function readValidatedHighlightImport(request: Request): Promise<ImportOutcome<ValidatedHighlightGroup[]>> {
@@ -221,14 +181,6 @@ export async function readValidatedBlockImport(request: Request): Promise<Import
   const parsed = await parseImportBody(request);
   if (!parsed.ok) return parsed;
   const validated = validateBlockImport(parsed.value);
-  if (!validated.ok) return { ok: false, response: importErrorResponse(validated.error) };
-  return { ok: true, value: validated.value };
-}
-
-export async function readValidatedSubscriptionImport(request: Request): Promise<ImportOutcome<ValidatedSubscriptionRule[]>> {
-  const parsed = await parseImportBody(request);
-  if (!parsed.ok) return parsed;
-  const validated = validateSubscriptionImport(parsed.value);
   if (!validated.ok) return { ok: false, response: importErrorResponse(validated.error) };
   return { ok: true, value: validated.value };
 }

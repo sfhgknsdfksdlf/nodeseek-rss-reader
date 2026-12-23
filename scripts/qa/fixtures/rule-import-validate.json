@@ -1,0 +1,201 @@
+{
+  "name": "rule-import highlight and block import validation",
+  "module": "rule-import",
+  "export": "validateHighlightImport",
+  "cases": [
+    {
+      "name": "validates and trims highlight groups and patterns",
+      "args": [
+        {
+          "groups": [
+            { "name": " G1 ", "color": "#AABBCC", "patterns": [" abc ", "A####B"] }
+          ]
+        }
+      ],
+      "expect": {
+        "ok": true,
+        "value": [
+          { "name": "G1", "color": "#AABBCC", "patterns": ["abc", "A####B"] }
+        ]
+      }
+    },
+    {
+      "name": "defaults missing group name and color and missing patterns to empty",
+      "args": [{ "groups": [{}] }],
+      "expect": {
+        "ok": true,
+        "value": [{ "name": "未命名", "color": "#ffe066", "patterns": [] }]
+      }
+    },
+    {
+      "name": "defaults an invalid color",
+      "args": [{ "groups": [{ "name": "x", "color": "red", "patterns": [] }] }],
+      "expect": {
+        "ok": true,
+        "value": [{ "name": "x", "color": "#ffe066", "patterns": [] }]
+      }
+    },
+    {
+      "name": "explicit empty groups is a valid replace-with-empty import",
+      "args": [{ "groups": [] }],
+      "expect": { "ok": true, "value": [] }
+    },
+    {
+      "name": "missing groups collection is rejected",
+      "args": [{}],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "groups", "index": -1, "reason": "缺少 groups 数组" }]
+        }
+      }
+    },
+    {
+      "name": "non-array groups is rejected",
+      "args": [{ "groups": {} }],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "groups", "index": -1, "reason": "必须是数组" }]
+        }
+      }
+    },
+    {
+      "name": "non-object body is rejected",
+      "args": [null],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "body", "index": -1, "reason": "请求体必须是 JSON 对象" }]
+        }
+      }
+    },
+    {
+      "name": "non-object group entry is reported with its index",
+      "args": [{ "groups": [null] }],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "groups[0]", "index": 0, "reason": "必须是对象" }]
+        }
+      }
+    },
+    {
+      "name": "non-array group patterns is reported",
+      "args": [{ "groups": [{ "patterns": "x" }] }],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "groups[0].patterns", "index": -1, "reason": "必须是数组" }]
+        }
+      }
+    },
+    {
+      "name": "invalid group pattern reports the full field path and pattern index",
+      "args": [{ "groups": [{ "patterns": ["ok", 42] }] }],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "groups[0].patterns[1]", "index": 1, "reason": "必须是字符串" }]
+        }
+      }
+    },
+    {
+      "name": "more than 20 groups is rejected",
+      "args": [
+        {
+          "groups": [
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            {}
+          ]
+        }
+      ],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "groups", "index": 20, "reason": "分组数量超过上限（最多 20 组）" }]
+        }
+      }
+    },
+
+    {
+      "name": "validates and trims block patterns",
+      "export": "validateBlockImport",
+      "args": [{ "patterns": [" a ", "B####C"] }],
+      "expect": { "ok": true, "value": ["a", "B####C"] }
+    },
+    {
+      "name": "explicit empty block patterns is valid",
+      "export": "validateBlockImport",
+      "args": [{ "patterns": [] }],
+      "expect": { "ok": true, "value": [] }
+    },
+    {
+      "name": "missing block patterns collection is rejected",
+      "export": "validateBlockImport",
+      "args": [{}],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "patterns", "index": -1, "reason": "缺少 patterns 数组" }]
+        }
+      }
+    },
+    {
+      "name": "non-array block patterns is rejected",
+      "export": "validateBlockImport",
+      "args": [{ "patterns": "x" }],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "patterns", "index": -1, "reason": "必须是数组" }]
+        }
+      }
+    },
+    {
+      "name": "invalid block pattern reports its index",
+      "export": "validateBlockImport",
+      "args": [{ "patterns": ["ok", ""] }],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "patterns[1]", "index": 1, "reason": "不能为空" }]
+        }
+      }
+    },
+    {
+      "name": "non-object block import body is rejected",
+      "export": "validateBlockImport",
+      "args": [null],
+      "expect": {
+        "ok": false,
+        "error": {
+          "status": 400,
+          "error": "导入数据无效",
+          "details": [{ "field": "body", "index": -1, "reason": "请求体必须是 JSON 对象" }]
+        }
+      }
+    }
+  ]
+}

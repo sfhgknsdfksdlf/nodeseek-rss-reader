@@ -735,3 +735,52 @@ README 记录 Cloudflare Workers GitHub 集成流程：主路径无需手动建 
 **QA 要求**：`npm run typecheck`、`npm run qa:fixtures`、相关 `npm run qa:abcd:async` stage、`lsp_diagnostics`、`git diff --check`；新增 fixture 覆盖 preflight raw done / incomplete / last_cleanup_at、cleanup due/not due、确定性 sampling 命中与 force、below-threshold prune 与 flags 保护、size 缺失/非法回退、state 0/1 不变；Queue first-sync 复用时释放审计 GUID 仍被过滤；预检失败回退保守读取。
 
 **部署与验收**：实现已获 owner 批准；agent 只提交到 factory，不部署、不访问远端 D1；owner 部署后核验 24h `exceededCpu`、sync p95/p99、通知/Queue/maintenance/consumer/prune。若仍不达标，再做一次性临时切点测量实验，不把 instrumentation 留在生产。
+
+### 纯阅读器改造（2026-12-23 owner 批准，分阶段 A/B/C/D）
+
+**效力**：本节是当前最新已批准设计。实施时与旧章节中订阅、通知、搜索/FTS、推送日志清理、通知游标/租约、ABCD 实验、旧容量裁剪以及旧已读中转协议冲突的功能描述，以本节和 `docs/2026-12-23-pure-reader.md` 为准；历史章节保留不改，仅作历史记录。
+
+**范围**：把应用收敛为纯阅读器。保留阅读列表、分页、板块筛选、认证与会话、已读状态、高亮/屏蔽规则、规则导入导出、管理员页、基础诊断与观测。移除订阅、Brevo/Telegram 通知、搜索/FTS、推送日志清理、通知游标/租约、ABCD 实验及实验专用临时埋点。保留 GUID 去重、`INSERT OR IGNORE`、HTML 清洗、`read_states(post_id)` 索引验证/恢复、用户规则隔离与单 Worker + D1 架构。
+
+**关键不变量**：
+- A 阶段无破坏性迁移，旧表、旧列、旧迁移全部保留，旧表不读、不写、不删；真正删除旧数据和清空用户邮箱/Telegram 绑定只在 C 阶段发生。
+- 帖子不做固定 30 天保留或按年龄删除；D 阶段固定 100MB 触发、90MB 停止，窗口 UTC 23:30 至 00:00（北京时间 07:30 至 08:00），移除管理员容量阈值与付费版开关。
+- Queue 保留决策经 Oracle 评估确认：A 阶段保留，B 阶段在 A 通过观察门槛后移除。
+- 严格执行 A 通过后做 B、B 稳定后做 C、C 完成后做 D，不得跨阶段提前删除旧数据或启用容量裁剪。
+- A 阶段保持当前 `/go?v=2` 与 read-state 协议不变，不迁移到 `/g`；`POST /api/read-state` 行为不变。
+
+**阶段摘要**：
+- **A（当前）**：移除搜索/FTS、订阅/通知/邮箱/Telegram、ABCD 实验与容量删除；保留 Queue 与 `IngestMessageV1`，单 sync cron，基础清理，容量探针与 `read_states(post_id)` 索引验证/恢复；旧表原样留存在 D1 中但完全退出运行路径。
+- **B**：A 部署并观察 72h 通过后，删除 Queue producer/consumer/DLQ、Queue 相关模块与分支、Queue 首同步辅助、`INGEST_MODE`/`INGEST_ITEMS_PER_MESSAGE`、构建期 Queue 创建和旧 cron 路由；仅保留 `*/1 * * * *` 单 sync cron。
+- **C**：B 稳定并获 owner 确认后，以新的顺序编号迁移执行破坏性清理：删除订阅、push_logs、FTS/搜索状态表，删除通知/搜索/裁剪设置与废弃 `sync_state` 键，清空 users 的 email、telegram_chat_id、telegram_bind_code、telegram_bind_code_expires_at，恢复管理员删除用户，清理旧模块、配置和文档；绝不改写已部署迁移。
+- **D**：C 完成后先测量真实删帖后 DB 大小与每日帖子量，再实现固定 100MB/90MB 容量裁剪、约 100 帖/批与经实测验证的每日上限（首版约 3000 条）；保留 24h 双护栏、最旧优先、先删 `read_states` 再删 `posts`、批次/并发/D1 配额保护，绝不删光全部帖子，不做年龄删除。
+
+**A 阶段 API 与页面限制**：
+- 保留：`GET /`、`/page/:page`、`/health`、`/icon.svg`、`/manifest.webmanifest`、`/go`、`/admin?token=`；`POST /api/auth/register|login|logout`；`GET /api/me`（仅基本会话用户）；`GET /api/posts`（仅普通列表，忽略 `q`）；`POST /api/read-state`；高亮/屏蔽的成品 API；`GET /api/export/highlights|blocks`、`POST /api/import/highlights|blocks`；`GET /api/rss-test`；`GET /api/debug/status`；管理员设置与用户列表 API。
+- 移除并返回 404：`POST /telegram/webhook`、全部 `/api/subscriptions` 路由、`/api/notification-settings`、`/api/account`、`/api/me/email`、`/api/me/telegram`、`/api/export/subscriptions`、`/api/import/subscriptions`。搜索 UI 移除，`q` 被忽略且不产生搜索语义或错误。
+- `POST /api/auth/register` 不再创建 Telegram 绑定码；认证、会话与 `/api/me` 基本身份保留。
+- 管理员设置只保留 `readStateRetentionDays`、`pageSize`、`dbPruneLimitMb`、`d1PaidEnabled`；搜索、通知、Brevo、Telegram、推送日志保留期设置移除。容量字段仅用于探针/诊断，不触发删除。
+- `DELETE /api/admin/users/:id` 在管理员 token 认证后、任何 D1 访问前固定返回 HTTP 503 JSON 维护响应，不执行删除；管理员页禁用删除操作；C 阶段恢复。
+- `/api/debug/status` 仅保留 `worker`、`database`、`sync`、`home`、`cronTiming`、`storage`、`rss`；`storage.deletionEnabled` 固定为 `false`；移除 `notifications`、`searchIndex`、订阅、通知游标/租约、推送日志与实验字段。`/api/rss-test` 保留。
+- UI 移除搜索框/状态/搜索词标记/本地搜索翻页、订阅标签与导入导出、邮箱/Telegram 绑定、通知设置；保留列表、板块、分页、已读、高亮、屏蔽、规则导入导出与精简管理员页。
+
+**A 阶段模块限制**：
+- 删除：`src/search.ts`、`src/notifications.ts`、`src/subscriptions.ts`、`src/cron-notify.ts`、`src/cron-maintenance.ts`、`src/abcd-experiment.ts`、`src/abcd-stages.ts`；`src/d1-metrics.ts` 仅用于实验时一并删除。
+- 适配：`index`、`rss`、`ingest-consumer`、`ingest-producer`、`prune`、`cron-preflight`、`cron-prefix`、`cleanup`、`auth`、`settings`、`render`、`posts`、`types`、`rule-import`、`observability`、`cron-role`、`first-sync`、`inline-gate`；保留 `ingest-message.ts` 的 V1 契约以及 `html`、`filters`、`rules`、`styles`、`db`、`board`、`time` 的保留职责。
+- 移除 ABCD 切点与临时阶段埋点，以及只为实验存在的 `MEASURE_CRON` 埋点；`observability` 只保留阅读器同步、基础清理、Queue 与失败观测。
+
+**A 阶段 cron、Queue 与容量限制**：
+- cron 配置只保留 `*/1 * * * *`。旧 `* * * * *`、`0-59 * * * *` 与未知触发器只记录路由/跳过日志并立即返回，不访问 D1、不同步、不入队、不清理、不裁剪；`cron_route` 日志保留。
+- 保留 inline 每分钟门禁（D1 失败 fail-open）和 merged preflight；预检失败走既有保守回退。
+- 保留 Queue producer/consumer/DLQ 绑定、`INGEST_MODE=inline|queue`、`INGEST_ITEMS_PER_MESSAGE`、`IngestMessageV1` 条数/64KB 目标/120KB 硬上限；consumer 只解析、清洗、`INSERT OR IGNORE`，不写/不读 FTS、不触发通知；已入队旧消息在没有 FTS 的代码下仍能处理入库。
+- 首同步保留 GUID 快照、10 分钟窗口、超时释放、`first_sync_incomplete` 审计与释放 GUID 过滤，但完成/释放不再写任何通知游标键；超限 item 继续跳过并记录 `last_ingest_error`。
+- 禁用全部容量删帖、容量导致的 `read_states` 删除、FTS 孤儿清理、`db_prune_lease` 获取/刷新/释放、删除配额预留与删除计数更新；不进入 `pruneOldPostsBySize` 删除分支，不写候选游标，不做满库回退/降级。历史帖子一条不删。
+- 保留 `SELECT 1` + `meta.size_after` 大小探针、现有近满库写入保护、基础清理（过期 `read_states`、rss_fetch_attempts、admin_sessions、sessions；移除 push_logs 清理）以及 `read_states(post_id)` 索引状态 `"0"`/`"1"`/`"2"` 的建索引、验证与恢复；不因容量删除 read_states。
+
+**A 阶段 QA 与验收**：
+- 退役 `scripts/qa/abcd-async.mjs`、`scripts/qa/abcd-worker.ts`、`tsconfig.abcd.json`、`package.json` 的 `qa:abcd:async`；移除搜索/FTS、订阅、通知游标、cron-notify、cron-maintenance 与实验 fixtures；适配保留 fixtures 去掉搜索、通知与裁剪删除断言。
+- 新增/保留 fixtures：旧 cron 安全跳过；容量窗口内删除/租约/计数/孤儿清理全禁用；无 FTS 时 Queue V1 消息仍入库；管理员删除 503 且零 D1；首同步释放无通知游标写入；`q` 忽略；RSS 解析、高亮/屏蔽链式规则、规则导入、清理、inline 门禁、HTML 清洗与 Queue V1 回归。
+- 执行 `npm run typecheck`、`npm run qa:fixtures`、`lsp_diagnostics`、`git diff --check`，并按真实路由验证移除路由 404、管理员删除 503、诊断字段形状、无搜索 UI、`/go?v=2` 与 read-state 未变。
+- owner 部署 A 后观察 72h：`INGEST_MODE=inline`、`exceededCpu=0`、CPU 目标达标、每 UTC 分钟至多一次有效同步、GUID 对账一致、队列排空且 DLQ 为空、无旧表访问、API/UI 回归通过，方可进入 B。
+
+完整契约、阶段验收、迁移与回滚细节见 `docs/2026-12-23-pure-reader.md`。参考开源实现：`johnwmail/tsrss`（单 Worker + D1 + 单 cron）、`ituff/cfrss` 的 `src/scheduled.ts`（有界 cron 同步）、`davidwkeith/workers` 的 `microsub` `consumer.ts`/`poll.ts`（Queue 幂等边界）。

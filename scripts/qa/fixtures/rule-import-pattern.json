@@ -1,0 +1,127 @@
+{
+  "name": "rule-import.validatePatternInput shared chained-rule validation gate",
+  "module": "rule-import",
+  "export": "validatePatternInput",
+  "cases": [
+    {
+      "name": "trims and accepts a plain pattern",
+      "args": [
+        "  abc  "
+      ],
+      "expect": {
+        "ok": true,
+        "pattern": "abc"
+      }
+    },
+    {
+      "name": "accepts a chained pattern and stores it verbatim",
+      "args": [
+        "A|B####C.*D####E"
+      ],
+      "expect": {
+        "ok": true,
+        "pattern": "A|B####C.*D####E"
+      }
+    },
+    {
+      "name": "preserves spaces around separators and trims the outer rule",
+      "args": [
+        "  Alpha #### Beta  "
+      ],
+      "expect": {
+        "ok": true,
+        "pattern": "Alpha #### Beta"
+      }
+    },
+    {
+      "name": "accepts 200 characters at the inclusive limit",
+      "args": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "expect": {
+        "ok": true,
+        "pattern": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "rejects 201 characters",
+      "args": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "expect": {
+        "ok": false,
+        "reason": "长度超过 200 字符"
+      }
+    },
+    {
+      "name": "rejects a non-string pattern",
+      "args": [
+        123
+      ],
+      "expect": {
+        "ok": false,
+        "reason": "必须是字符串"
+      }
+    },
+    {
+      "name": "rejects an empty pattern",
+      "args": [
+        "   "
+      ],
+      "expect": {
+        "ok": false,
+        "reason": "不能为空"
+      }
+    },
+    {
+      "name": "rejects an empty chained segment",
+      "args": [
+        "A####"
+      ],
+      "expect": {
+        "ok": false,
+        "reason": "分段不能为空"
+      }
+    },
+    {
+      "name": "rejects more than four segments",
+      "args": [
+        "a####b####c####d####e"
+      ],
+      "expect": {
+        "ok": false,
+        "reason": "分段数量超过上限（最多 4 段）"
+      }
+    },
+    {
+      "name": "rejects an invalid regex segment",
+      "args": [
+        "("
+      ],
+      "expect": {
+        "ok": false,
+        "reason": "不是有效的正则表达式"
+      }
+    },
+    {
+      "name": "rejects a backtracking hazard",
+      "args": [
+        "(a+)+"
+      ],
+      "expect": {
+        "ok": false,
+        "reason": "不是有效的正则表达式"
+      }
+    },
+    {
+      "name": "accepts an escaped literal hash quantifier",
+      "args": [
+        "a#{4}b"
+      ],
+      "expect": {
+        "ok": true,
+        "pattern": "a#{4}b"
+      }
+    }
+  ]
+}

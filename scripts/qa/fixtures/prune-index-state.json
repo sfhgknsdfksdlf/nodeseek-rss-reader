@@ -1,0 +1,269 @@
+{
+  "name": "prune read_states(post_id) index state and verification helpers",
+  "module": "prune",
+  "export": "decodeIndexSnapshot",
+  "cases": [
+    {
+      "name": "absent row decodes to state 0 not present",
+      "args": [null, null, false],
+      "expect": { "value": "0", "raw": "", "updatedAt": "", "present": false, "invalid": false }
+    },
+    {
+      "name": "present state 0 row has empty updatedAt when timestamp is null",
+      "args": ["0", null, true],
+      "expect": { "value": "0", "raw": "0", "updatedAt": "", "present": true, "invalid": false }
+    },
+    {
+      "name": "state 1 with timestamp",
+      "args": ["1", "2026-12-14T23:30:00.000Z", true],
+      "expect": { "value": "1", "raw": "1", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": false }
+    },
+    {
+      "name": "state 2 with timestamp",
+      "args": ["2", "2026-12-15T00:00:00.000Z", true],
+      "expect": { "value": "2", "raw": "2", "updatedAt": "2026-12-15T00:00:00.000Z", "present": true, "invalid": false }
+    },
+    {
+      "name": "invalid raw value is kept as invalid state 0",
+      "args": ["garbage", "2026-12-14T23:30:00.000Z", true],
+      "expect": { "value": "0", "raw": "garbage", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": true }
+    },
+    {
+      "name": "present null value is invalid with empty raw",
+      "args": [null, "2026-12-14T23:30:00.000Z", true],
+      "expect": { "value": "0", "raw": "", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": true }
+    },
+    {
+      "name": "absent flag overrides a provided value",
+      "args": ["2", "2026-12-14T23:30:00.000Z", false],
+      "expect": { "value": "0", "raw": "", "updatedAt": "", "present": false, "invalid": false }
+    },
+
+    {
+      "name": "failed window when state 0 was written inside today's window",
+      "export": "failedIndexWindow",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": true
+    },
+    {
+      "name": "failed window does not carry to the next UTC day",
+      "export": "failedIndexWindow",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-15T23:45:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "failed window needs the update itself to be inside the window",
+      "export": "failedIndexWindow",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "2026-12-14T23:00:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "failed window ignores missing timestamp",
+      "export": "failedIndexWindow",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "failed window ignores invalid state",
+      "export": "failedIndexWindow",
+      "args": [
+        { "value": "0", "raw": "x", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": true },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "failed window ignores non-zero state",
+      "export": "failedIndexWindow",
+      "args": [
+        { "value": "2", "raw": "2", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "failed window ignores unparseable timestamp",
+      "export": "failedIndexWindow",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "not-a-date", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": false
+    },
+
+    {
+      "name": "can claim state 0 inside the window without a failure marker",
+      "export": "canClaimIndexBuild",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:30:00.000Z" }
+      ],
+      "expect": true
+    },
+    {
+      "name": "cannot claim again after a same-window failure marker",
+      "export": "canClaimIndexBuild",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:40:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "can claim on the next UTC day's window despite an old failure marker",
+      "export": "canClaimIndexBuild",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "2026-12-14T23:30:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-15T23:40:00.000Z" }
+      ],
+      "expect": true
+    },
+    {
+      "name": "cannot claim in state 1 or state 2",
+      "export": "canClaimIndexBuild",
+      "args": [
+        { "value": "1", "raw": "1", "updatedAt": "", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:40:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "cannot claim an invalid state",
+      "export": "canClaimIndexBuild",
+      "args": [
+        { "value": "0", "raw": "x", "updatedAt": "", "present": true, "invalid": true },
+        { "$date": "2026-12-14T23:40:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "cannot claim outside the window",
+      "export": "canClaimIndexBuild",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:29:59.999Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "cannot claim after the window closes at 00:00",
+      "export": "canClaimIndexBuild",
+      "args": [
+        { "value": "0", "raw": "0", "updatedAt": "", "present": true, "invalid": false },
+        { "$date": "2026-12-15T00:00:00.000Z" }
+      ],
+      "expect": false
+    },
+
+    {
+      "name": "state 2 with no timestamp counts as today's index day",
+      "export": "isIndexDay",
+      "args": [
+        { "value": "2", "raw": "2", "updatedAt": "", "present": true, "invalid": false },
+        { "$date": "2026-12-14T12:00:00.000Z" }
+      ],
+      "expect": true
+    },
+    {
+      "name": "state 2 entered today is today's index day",
+      "export": "isIndexDay",
+      "args": [
+        { "value": "2", "raw": "2", "updatedAt": "2026-12-14T23:35:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": true
+    },
+    {
+      "name": "state 2 entered yesterday is not today's index day",
+      "export": "isIndexDay",
+      "args": [
+        { "value": "2", "raw": "2", "updatedAt": "2026-12-14T23:35:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-15T00:05:00.000Z" }
+      ],
+      "expect": false
+    },
+    {
+      "name": "non-state-2 is never index day",
+      "export": "isIndexDay",
+      "args": [
+        { "value": "1", "raw": "1", "updatedAt": "2026-12-14T23:35:00.000Z", "present": true, "invalid": false },
+        { "$date": "2026-12-14T23:45:00.000Z" }
+      ],
+      "expect": false
+    },
+
+    {
+      "name": "accepts the exact read_states index DDL",
+      "export": "isExpectedReadStatesIndexSql",
+      "args": ["CREATE INDEX IF NOT EXISTS idx_read_states_post_id ON read_states(post_id);"],
+      "expect": true
+    },
+    {
+      "name": "accepts lowercase whitespace-quoted equivalent DDL",
+      "export": "isExpectedReadStatesIndexSql",
+      "args": ["  create   index if not exists `idx_read_states_post_id` on `read_states` ( `post_id` )  "],
+      "expect": true
+    },
+    {
+      "name": "rejects a unique index",
+      "export": "isExpectedReadStatesIndexSql",
+      "args": ["CREATE UNIQUE INDEX idx_read_states_post_id ON read_states(post_id);"],
+      "expect": false
+    },
+    {
+      "name": "rejects a partial index",
+      "export": "isExpectedReadStatesIndexSql",
+      "args": ["CREATE INDEX idx_read_states_post_id ON read_states(post_id) WHERE post_id > 0;"],
+      "expect": false
+    },
+    {
+      "name": "rejects the wrong column",
+      "export": "isExpectedReadStatesIndexSql",
+      "args": ["CREATE INDEX idx_read_states_post_id ON read_states(user_id);"],
+      "expect": false
+    },
+    {
+      "name": "rejects the wrong table",
+      "export": "isExpectedReadStatesIndexSql",
+      "args": ["CREATE INDEX idx_read_states_post_id ON posts(post_id);"],
+      "expect": false
+    },
+    {
+      "name": "rejects an empty definition",
+      "export": "isExpectedReadStatesIndexSql",
+      "args": ["   "],
+      "expect": false
+    },
+
+    {
+      "name": "only unknown claim outcome aborts normal work",
+      "export": "claimAbortsNormalWork",
+      "args": ["unknown"],
+      "expect": true
+    },
+    {
+      "name": "claimed outcome does not abort normal work",
+      "export": "claimAbortsNormalWork",
+      "args": ["claimed"],
+      "expect": false
+    },
+    {
+      "name": "not-claimed outcome does not abort normal work",
+      "export": "claimAbortsNormalWork",
+      "args": ["not-claimed"],
+      "expect": false
+    }
+  ]
+}

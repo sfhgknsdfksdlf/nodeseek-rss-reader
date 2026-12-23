@@ -25,20 +25,6 @@ function readMode(name, fallback, allowed) {
 const ingestMode = readMode("INGEST_MODE", "inline", ["inline", "queue"]);
 const htmlMode = readMode("HTML_MODE", "regex", ["regex", "rewriter"]);
 const itemsPerMessage = readMode("INGEST_ITEMS_PER_MESSAGE", "5", ["1", "3", "5"]);
-// Temporary cron measurement switch; off unless MEASURE_CRON is explicitly "1".
-const measureCron = (process.env.MEASURE_CRON || "").trim() === "1" ? "1" : "";
-// Temporary CPU-stage experiment switch. The raw value must match exactly:
-// "2" enables the v2 six-cut generation, "3" enables the v3 exhaustive inline
-// instrumentation, and a trimmed "1" keeps the legacy v1 behavior; anything
-// else (including " 3 ") is off.
-const rawAbcdExperiment = process.env.ABCD_EXPERIMENT;
-const abcdExperiment = rawAbcdExperiment === "2"
-  ? "2"
-  : rawAbcdExperiment === "3"
-    ? "3"
-    : (rawAbcdExperiment || "").trim() === "1"
-      ? "1"
-      : "";
 
 function commitVersion() {
   const result = spawnSync("git", ["rev-parse", "--short=7", "HEAD"], { cwd: root, encoding: "utf8" });
@@ -196,9 +182,7 @@ function buildConfig(databaseId, version) {
   "compatibility_date": "2026-04-24",
   "triggers": {
     "crons": [
-      "*/1 * * * *",
-      "* * * * *",
-      "0-59 * * * *"
+      "*/1 * * * *"
     ]
   },
   "observability": {
@@ -242,9 +226,7 @@ function buildConfig(databaseId, version) {
     "COMMIT_VERSION": "${version}",
     "INGEST_MODE": "${ingestMode}",
     "INGEST_ITEMS_PER_MESSAGE": "${itemsPerMessage}",
-    "HTML_MODE": "${htmlMode}",
-    "MEASURE_CRON": "${measureCron}",
-    "ABCD_EXPERIMENT": "${abcdExperiment}"
+    "HTML_MODE": "${htmlMode}"
   }
 }
 `;
@@ -285,7 +267,7 @@ async function main() {
   console.log(`Updated ${rootConfig} so Cloudflare deploys with DB + Queue bindings`);
   console.log(`D1 binding: DB -> ${databaseName} (${databaseId})`);
   console.log(`Queue binding: INGEST_QUEUE -> ${ingestQueueName}; DLQ -> ${deadLetterQueueName}`);
-  console.log(`Ingest mode: ${ingestMode}; HTML mode: ${htmlMode}; items/message: ${itemsPerMessage}; measure cron: ${measureCron || "off"}; abcd experiment: ${abcdExperiment || "off"}`);
+  console.log(`Ingest mode: ${ingestMode}; HTML mode: ${htmlMode}; items/message: ${itemsPerMessage}`);
   run(["d1", "migrations", "apply", databaseName, "--remote", "--config", generatedConfig]);
   verifyMigratedDatabase();
   // Re-check immediately before the dry-run so the last readiness check is as

@@ -4,60 +4,52 @@
   "export": "estimatePrefixQueries",
   "cases": [
     {
-      "name": "inline ok, 20 feed items and 1 new post, estimates 16",
+      "name": "inline ok, 20 feed items and 1 new post, estimates 15",
       "args": [
         { "ok": true, "timings": { "parseItemCount": 20, "insertNewCount": 1 } },
         "inline"
       ],
-      "expect": 16
+      "expect": 15
     },
     {
-      "name": "inline ok, 250 feed items and 1 new post, estimates 18",
+      "name": "inline ok, 250 feed items and 1 new post, estimates 17",
       "args": [
         { "ok": true, "timings": { "parseItemCount": 250, "insertNewCount": 1 } },
         "inline"
       ],
-      "expect": 18
+      "expect": 17
     },
     {
-      "name": "inline first sync adds the two-query cursor bootstrap",
+      "name": "inline ok, 20 feed items and 0 new posts, estimates 14",
       "args": [
-        { "ok": true, "firstSync": true, "timings": { "parseItemCount": 20, "insertNewCount": 1 } },
+        { "ok": true, "timings": { "parseItemCount": 20, "insertNewCount": 0 } },
         "inline"
       ],
-      "expect": 18
+      "expect": 14
     },
     {
-      "name": "inline index failure adds the two-query diagnostic pair",
-      "args": [
-        { "ok": true, "timings": { "parseItemCount": 20, "insertNewCount": 1, "indexFailureCount": 1 } },
-        "inline"
-      ],
-      "expect": 18
-    },
-    {
-      "name": "inline failed sync charges the full failure ceiling, 41",
+      "name": "inline failed sync charges the full failure ceiling, 40",
       "args": [
         { "ok": false },
         "inline"
       ],
-      "expect": 41
+      "expect": 40
     },
     {
-      "name": "queue ok estimates 20",
+      "name": "queue ok estimates 19",
       "args": [
         { "ok": true },
         "queue"
       ],
-      "expect": 20
+      "expect": 19
     },
     {
-      "name": "queue failed adds the two-query failure cost, 22",
+      "name": "queue failed adds the two-query failure cost, 21",
       "args": [
         { "ok": false },
         "queue"
       ],
-      "expect": 22
+      "expect": 21
     }
   ]
 }
